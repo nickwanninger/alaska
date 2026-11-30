@@ -25,5 +25,8 @@ namespace alaska {
     const char *swap_path = "alaska.swap";
     size_t swap_buffer_pool_mb = 64;
     bool swap_use_memory_disk = false;
+
+    // Handle fault emulation spec (see kbe/Service.hpp). nullptr: use ALASKA_KBE.
+    const char *kbe = nullptr;
   };
 }  // namespace alaska

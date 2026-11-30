@@ -309,6 +309,21 @@ static void *cmd_thread_function(void *arg) {
 #include <alaska/dwarf/dwarf_parser.h>
 
 
+// Handle fault emulation statistics, from the process that made the runtime.
+static pid_t kbe_pid = 0;
+static void kbe_exit(void) {
+  if (getpid() != kbe_pid) return;
+  const char *path = getenv("ALASKA_KBE_STATS");
+  FILE *out = path ? fopen(path, "w") : stderr;
+  if (out == nullptr) {
+    perror("ALASKA_KBE_STATS");
+    return;
+  }
+  the_runtime->kbe->print_stats(out);
+  if (out != stderr) fclose(out);
+}
+
+
 void __attribute__((constructor(102))) alaska_init(void) {
   alaska::Configuration config;
   config.swap_enabled = true;
@@ -319,6 +334,10 @@ void __attribute__((constructor(102))) alaska_init(void) {
   the_runtime = new alaska::Runtime(config);
   // Attach the runtime's barrier manager
   the_runtime->barrier_manager = &the_barrier_manager;
+  if (the_runtime->kbe != nullptr) {
+    kbe_pid = getpid();
+    atexit(kbe_exit);
+  }
   // Trigger the current() bootstrap swap now so the hot path skips init checks.
   alaska::ThreadCache::current();
   if (getenv("ALASKA_NO_BARRIER_THREAD") == nullptr) {

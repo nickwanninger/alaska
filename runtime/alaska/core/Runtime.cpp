@@ -68,6 +68,9 @@ namespace alaska {
     // Attach a default barrier manager
     this->barrier_manager = &global_nop_barrier_manager;
 
+    const char *kbe_spec = config.kbe ? config.kbe : getenv("ALASKA_KBE");
+    if (kbe_spec != nullptr && kbe_spec[0] != '\0') this->kbe = alaska::kbe::create(kbe_spec);
+
     log_debug("Created a new Alaska Runtime @ %p", this);
     atomic_set(runtime_initialized, true);
   }
@@ -76,6 +79,7 @@ namespace alaska {
     log_debug("Destroying Alaska Runtime");
     delete swap_space;
     delete swap_pool;
+    delete kbe;
     // Unset the global instance so anoruntime can be allocated
     atomic_set(g_runtime, nullptr);
   }
@@ -166,6 +170,11 @@ namespace alaska {
       auto *actor = alaska::ThreadCache::current();
       auto *swap = get_swap_space();
       return (swap != nullptr && swap->handle_fault(m, actor)) ? 0 : -1;
+    }
+
+    if (kbe != nullptr) {
+      kbe->on_fault(m);
+      return 0;
     }
 
     alaska::ObjectHeader *header = alaska::ObjectHeader::from(m);

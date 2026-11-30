@@ -235,6 +235,7 @@ namespace alaska {
       }
 
       m.set_pointer(ptr);
+      if (unlikely(runtime.kbe != nullptr)) runtime.kbe->on_alloc(&m);
 
       result = m.to_handle(0);
     }
@@ -291,6 +292,7 @@ namespace alaska {
     size_t rounded_size = alaska::class_to_size(cls);
     header->reset(*mapping, rounded_size);
     mapping->set_pointer(header->data());
+    if (unlikely(runtime.kbe != nullptr)) runtime.kbe->on_alloc(mapping);
 
     // // Start off tracing the object in the trace queue.
     // mapping->set_access_traced(true);

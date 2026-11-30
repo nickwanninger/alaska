@@ -178,15 +178,18 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
       return (alaska::Mapping *)this->value;
     }
 
-    bool is_free(void) const {
+    bool is_free(void) const { return is_free_value(this->value); }
+
+    // Is `v` the value of a free mapping (this mapping)?
+    bool is_free_value(uint64_t v) const {
       // A mapping is free if the pointer is NULL, or if the pointer points to a location within the
       // same 2mb page as the mapping itself.
 
-      if (this->value == 0) return true;
+      if (v == 0) return true;
 
       // Check if the pointer is within the same 2mb page as the mapping itself
       uintptr_t mapping_addr = (uintptr_t)this;
-      uintptr_t ptr_addr = (uintptr_t)this->value;
+      uintptr_t ptr_addr = (uintptr_t)v;
       uintptr_t mapping_page = mapping_addr & ~(0x1fffff);  // 2MB page size
       uintptr_t ptr_page = ptr_addr & ~(0x1fffff);          // 2MB page size
       if (mapping_page == ptr_page) {
@@ -195,6 +198,25 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
       }
       // TODO:
       return false;
+    }
+
+    // Atomically set or clear the invalid bit of a mapping that holds an object in memory. A free
+    // or swapped out mapping does not change. Another thread can allocate or free this mapping at
+    // the same time: a free writes the free list link, and then the compare and swap fails.
+    // Returns true if the bit changed, and then the object pointer in `ptr`.
+    bool try_set_invalid(bool to, void **ptr = nullptr) {
+      uint64_t v = __atomic_load_n(&this->value, __ATOMIC_RELAXED);
+      while (true) {
+        if (is_free_value(v)) return false;
+        if ((v & HTE_MASK_PENDING) && (v & ALASKA_SWAP_TAG_MASK)) return false;  // swapped out
+        if (HTE_IS_PENDING(v) == to) return false;
+        uint64_t n = to ? (v | HTE_MASK_PENDING) : (v & ~HTE_MASK_PENDING);
+        if (__atomic_compare_exchange_n(
+                &this->value, &v, n, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+          if (ptr) *ptr = HTE_GET_POINTER(v);
+          return true;
+        }
+      }
     }
 
 

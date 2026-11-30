@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <alaska/alaska.hpp>
 #include <ck/lock.h>
+#include <ck/ring.h>
 
 namespace alaska {
   class HandleTable;
@@ -59,7 +60,7 @@ namespace alaska::kbe {
     uint64_t resident_peak = 0;       // most resident groups at one time
   };
 
-  class Service {
+  class Service final : public alaska::InternalHeapAllocated {
    public:
     explicit Service(const Config &config);
     ~Service();
@@ -92,10 +93,8 @@ namespace alaska::kbe {
 
     uint64_t m_ngroups = 0;
     uint8_t *m_resident = nullptr;  // one flag per group (mmap, lazily backed)
-    // FIFO of the resident groups, as a ring buffer of `budget` entries.
-    uint64_t *m_fifo = nullptr;
-    uint64_t m_fifo_head = 0;
-    uint64_t m_fifo_count = 0;
+    // The resident groups, oldest first. Empty if there is no budget.
+    ck::ring<uint64_t> m_fifo;
   };
 
   // Make a service from a spec string (see Config::parse). Aborts on a bad spec.

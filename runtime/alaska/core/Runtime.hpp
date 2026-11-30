@@ -10,6 +10,7 @@
  */
 
 #pragma once
+#include <alaska/kbe/Service.hpp>
 #include <alaska/handles/HandleTable.hpp>
 #include <alaska/work/BarrierManager.hpp>
 #include <alaska/util/Logger.hpp>
@@ -87,6 +88,8 @@ namespace alaska {
     // Check if a pointer is a valid handle
     bool is_valid_handle(void *p);
     RateCounter handle_faults;
+    // Handle fault emulation, or nullptr if it is off.
+    alaska::kbe::Service *kbe = nullptr;
     // Deal with a handle fault on some handle pointer `handle`
     int handle_fault(uint64_t handle);
 

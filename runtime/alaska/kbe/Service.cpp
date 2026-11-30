@@ -91,16 +91,15 @@ namespace alaska::kbe {
 
 
   Service::Service(const Config &config)
-      : m_config(config) {
+      : m_config(config)
+      , m_fifo(config.budget) {
     m_ngroups = HandleTable::handle_count / m_config.group_hids + 1;
     m_resident = (uint8_t *)map_zeroed(m_ngroups);
-    if (m_config.budget > 0) m_fifo = (uint64_t *)map_zeroed(m_config.budget * sizeof(uint64_t));
   }
 
 
   Service::~Service() {
     munmap(m_resident, m_ngroups);
-    if (m_fifo) munmap(m_fifo, m_config.budget * sizeof(uint64_t));
   }
 
 
@@ -134,17 +133,14 @@ namespace alaska::kbe {
     m_resident[gid] = 1;
     if (m_config.budget == 0) return true;
 
-    if (m_fifo_count == m_config.budget) {
-      uint64_t victim = m_fifo[m_fifo_head];
-      m_fifo_head = (m_fifo_head + 1) % m_config.budget;
-      m_fifo_count--;
+    if (m_fifo.is_full()) {
+      uint64_t victim = m_fifo.pop();
       m_resident[victim] = 0;
       m_stats.evictions++;
       m_stats.evicted_handles += set_group_invalid(victim, true, nullptr);
     }
-    m_fifo[(m_fifo_head + m_fifo_count) % m_config.budget] = gid;
-    m_fifo_count++;
-    if (m_fifo_count > m_stats.resident_peak) m_stats.resident_peak = m_fifo_count;
+    m_fifo.push(gid);
+    if (m_fifo.size() > m_stats.resident_peak) m_stats.resident_peak = m_fifo.size();
     return true;
   }
 
@@ -177,7 +173,7 @@ namespace alaska::kbe {
 
   uint64_t Service::resident_groups(void) {
     ck::scoped_lock l(m_lock);
-    return m_config.budget ? m_fifo_count : 0;
+    return m_fifo.size();
   }
 
 
