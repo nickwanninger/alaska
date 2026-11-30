@@ -444,6 +444,21 @@ void alaska::insertConservativeTranslations(llvm::Function &F) {
         insertReleaseBefore(I.getNextNode(), ptr);
         continue;
       }
+
+      // Atomics access memory through their pointer operand, like a load or a store.
+      unsigned ptrIndex;
+      if (isa<AtomicRMWInst>(&I)) {
+        ptrIndex = AtomicRMWInst::getPointerOperandIndex();
+      } else if (isa<AtomicCmpXchgInst>(&I)) {
+        ptrIndex = AtomicCmpXchgInst::getPointerOperandIndex();
+      } else {
+        continue;
+      }
+      auto ptr = I.getOperand(ptrIndex);
+      if (!shouldTranslate(ptr)) continue;
+      auto t = insertTranslationBefore(&I, ptr);
+      I.setOperand(ptrIndex, t);
+      insertReleaseBefore(I.getNextNode(), ptr);
     }
   }
 

@@ -52,6 +52,14 @@ struct TranslationVisitor : public llvm::InstVisitor<TranslationVisitor> {
     auto t = get_incoming_translated_value(node);
     I.setOperand(1, t);
   }
+  void visitAtomicRMWInst(llvm::AtomicRMWInst &I) {
+    auto t = get_incoming_translated_value(node);
+    I.setOperand(llvm::AtomicRMWInst::getPointerOperandIndex(), t);
+  }
+  void visitAtomicCmpXchgInst(llvm::AtomicCmpXchgInst &I) {
+    auto t = get_incoming_translated_value(node);
+    I.setOperand(llvm::AtomicCmpXchgInst::getPointerOperandIndex(), t);
+  }
 
   void visitPHINode(llvm::PHINode &I) {
     // Create a phi of translated pointers. Its incoming values are other nodes in the tree, so

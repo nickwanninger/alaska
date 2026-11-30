@@ -266,11 +266,15 @@ alaska::PointerFlowGraph::PointerFlowGraph(llvm::Function &func)
   std::map<Instruction *, Use *> sinks;
   for (auto &BB : func) {
     for (auto &I : BB) {
-      // Only loads and stores are sinks
+      // Only memory accesses are sinks: loads, stores and atomics
       if (auto *load = dyn_cast<LoadInst>(&I)) {
         sinks[load] = &load->getOperandUse(0);
       } else if (auto *store = dyn_cast<StoreInst>(&I)) {
         sinks[store] = &store->getOperandUse(1);
+      } else if (auto *rmw = dyn_cast<AtomicRMWInst>(&I)) {
+        sinks[rmw] = &rmw->getOperandUse(AtomicRMWInst::getPointerOperandIndex());
+      } else if (auto *cas = dyn_cast<AtomicCmpXchgInst>(&I)) {
+        sinks[cas] = &cas->getOperandUse(AtomicCmpXchgInst::getPointerOperandIndex());
       }
     }
   }
