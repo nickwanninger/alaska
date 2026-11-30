@@ -168,6 +168,24 @@ TEST_F(KbeTest, EvictionSkipsFreeMappings) {
 }
 
 
+TEST(KbeNoBudget, CountsResidentGroups) {
+  alaska::Configuration config;
+  config.kbe = "group=4,budget=0";
+  alaska::Runtime rt(config);
+  auto *tc = rt.new_threadcache();
+  std::vector<void *> handles;
+  for (int i = 0; i < 16; i++) handles.push_back(tc->halloc(16));
+  // HIDs 1 to 16 are in groups 0 to 4, and nothing is evicted.
+  EXPECT_EQ(rt.kbe->resident_groups(), 5u);
+  auto s = rt.kbe->stats();
+  EXPECT_EQ(s.resident_peak, 5u);
+  EXPECT_EQ(s.evictions, 0u);
+  for (void *h : handles) EXPECT_FALSE(alaska::Mapping::from_handle(h)->fault_pending());
+  for (void *h : handles) tc->hfree(h);
+  rt.del_threadcache(tc);
+}
+
+
 TEST(KbeOff, NoServiceWithoutSpec) {
   alaska::Configuration config;
   config.kbe = "";

@@ -57,7 +57,7 @@ namespace alaska::kbe {
     uint64_t alloc_fill_handles = 0;  // handles made valid by alloc fills
     uint64_t evictions = 0;           // groups evicted
     uint64_t evicted_handles = 0;     // handles made invalid by evictions
-    uint64_t resident_peak = 0;       // most resident groups at one time
+    uint64_t resident_peak = 0;       // most resident groups at one time (also with no budget)
   };
 
   class Service final : public alaska::InternalHeapAllocated {
@@ -93,6 +93,7 @@ namespace alaska::kbe {
 
     uint64_t m_ngroups = 0;
     uint8_t *m_resident = nullptr;  // one flag per group (mmap, lazily backed)
+    uint64_t m_nresident = 0;       // resident groups
     // The resident groups, oldest first. Empty if there is no budget.
     ck::ring<uint64_t> m_fifo;
   };

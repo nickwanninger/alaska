@@ -131,16 +131,18 @@ namespace alaska::kbe {
     if (m_resident[gid]) return false;
 
     m_resident[gid] = 1;
-    if (m_config.budget == 0) return true;
-
-    if (m_fifo.is_full()) {
-      uint64_t victim = m_fifo.pop();
-      m_resident[victim] = 0;
-      m_stats.evictions++;
-      m_stats.evicted_handles += set_group_invalid(victim, true, nullptr);
+    m_nresident++;
+    if (m_config.budget > 0) {
+      if (m_fifo.is_full()) {
+        uint64_t victim = m_fifo.pop();
+        m_resident[victim] = 0;
+        m_nresident--;
+        m_stats.evictions++;
+        m_stats.evicted_handles += set_group_invalid(victim, true, nullptr);
+      }
+      m_fifo.push(gid);
     }
-    m_fifo.push(gid);
-    if (m_fifo.size() > m_stats.resident_peak) m_stats.resident_peak = m_fifo.size();
+    if (m_nresident > m_stats.resident_peak) m_stats.resident_peak = m_nresident;
     return true;
   }
 
@@ -173,7 +175,7 @@ namespace alaska::kbe {
 
   uint64_t Service::resident_groups(void) {
     ck::scoped_lock l(m_lock);
-    return m_fifo.size();
+    return m_nresident;
   }
 
 
