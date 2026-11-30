@@ -57,8 +57,14 @@ namespace alaska::kbe {
           snprintf(err, errlen, "budget_kb '%.*s' is not a number", (int)vlen, val);
           return false;
         }
+      } else if (klen == 7 && !strncmp(p, "measure", 7)) {
+        if (vlen != 1 || (val[0] != '0' && val[0] != '1')) {
+          snprintf(err, errlen, "measure '%.*s' must be 0 or 1", (int)vlen, val);
+          return false;
+        }
+        measure = val[0] == '1';
       } else {
-        snprintf(err, errlen, "unknown key '%.*s' (strategy, budget_kb)", (int)klen, p);
+        snprintf(err, errlen, "unknown key '%.*s' (strategy, budget_kb, measure)", (int)klen, p);
         return false;
       }
       p += len;
@@ -73,10 +79,14 @@ namespace alaska::kbe {
     fprintf(out,
             "ALASKA_KBE strategy=%s budget_kb=%lu faults=%lu fault_handles=%lu fault_bytes=%lu "
             "spurious_faults=%lu moves=%lu alloc_fills=%lu alloc_fill_handles=%lu evictions=%lu "
-            "evicted_handles=%lu evicted_bytes=%lu resident_peak=%lu resident_bytes_peak=%lu\n",
+            "evicted_handles=%lu evicted_bytes=%lu resident_peak=%lu resident_bytes_peak=%lu "
+            "measure=%d prefetch_handles=%lu prefetch_bytes=%lu used_handles=%lu used_bytes=%lu "
+            "unused_handles=%lu unused_bytes=%lu\n",
             strategy_name(), m_config.budget_kb, s.faults, s.fault_handles, s.fault_bytes,
             s.spurious_faults, s.moves, s.alloc_fills, s.alloc_fill_handles, s.evictions,
-            s.evicted_handles, s.evicted_bytes, s.resident_peak, s.resident_bytes_peak);
+            s.evicted_handles, s.evicted_bytes, s.resident_peak, s.resident_bytes_peak,
+            m_config.measure ? 1 : 0, s.prefetch_handles, s.prefetch_bytes, s.used_handles,
+            s.used_bytes, s.unused_handles, s.unused_bytes);
   }
 
 
@@ -116,7 +126,7 @@ namespace alaska::kbe {
       if (m_resident[gid]) {
         add_bytes(gid, size);
       } else {
-        uint64_t handles = make_resident(gid);
+        uint64_t handles = make_resident(gid, hid);
         m_stats.alloc_fills++;
         m_stats.alloc_fill_handles += handles;
       }
@@ -128,12 +138,18 @@ namespace alaska::kbe {
       ck::scoped_lock l(m_lock);
       uint32_t gid = m_strategy.group_of(hid);
       if (gid != GroupTable::none && m_resident[gid]) sub_bytes(gid, object_size(hid));
+      if (m_config.measure && HTE_IS_TRACED(m->get_raw_value())) {
+        // Freed while on probation: prefetched, but never used.
+        m_stats.unused_handles++;
+        m_stats.unused_bytes += object_size(hid);
+      }
       m_strategy.on_free(hid);
     }
 
     void on_fault(alaska::Mapping *m) override {
       uint64_t hid = m->handle_id();
       ck::scoped_lock l(m_lock);
+      if (m_config.measure && first_use(m, hid)) return;
       m_stats.faults++;
       uint32_t gid = m_strategy.group_of(hid);
       if (gid == GroupTable::none || m_resident[gid]) {
@@ -142,13 +158,13 @@ namespace alaska::kbe {
         m_stats.spurious_faults++;
         return;
       }
-      m_stats.fault_handles += make_resident(gid);
+      m_stats.fault_handles += make_resident(gid, hid);
       m_stats.fault_bytes += m_group_bytes[gid];
       m_strategy.on_fault(hid, *this);
       // The faulting handle must end valid: if the strategy moved it to a
       // group that is not resident (a new one), make that group resident.
       gid = m_strategy.group_of(hid);
-      if (!m_resident[gid]) make_resident(gid);
+      if (!m_resident[gid]) make_resident(gid, hid);
       fit_budget(gid);
     }
 
@@ -206,6 +222,18 @@ namespace alaska::kbe {
       return (T *)p;
     }
 
+    // A translation of a handle on probation (traced, not invalid): count its
+    // first use and let the access go on. Returns false if `m` is not on probation.
+    bool first_use(alaska::Mapping *m, uint64_t hid) {
+      uint64_t v = m->get_raw_value();
+      if (!HTE_IS_TRACED(v) || HTE_IS_PENDING(v)) return false;
+      if (m->try_update_bits(0, HTE_MASK_TRACED)) {
+        m_stats.used_handles++;
+        m_stats.used_bytes += object_size(hid);
+      }
+      return true;
+    }
+
     void note_peak(void) {
       if (m_nresident > m_stats.resident_peak) m_stats.resident_peak = m_nresident;
       if (m_resident_bytes > m_stats.resident_bytes_peak)
@@ -226,12 +254,29 @@ namespace alaska::kbe {
       m_resident_bytes -= size;
     }
 
-    // Make `gid` resident (it is not). Returns the handles that became valid.
-    uint64_t make_resident(uint32_t gid) {
+    // Make `gid` resident (it is not) for the handle `trigger` (a fault or an
+    // allocation). Returns the handles that became valid. With measure=1, the
+    // other members go on probation (the traced bit).
+    uint64_t make_resident(uint32_t gid, uint64_t trigger) {
       uint64_t handles = 0, bytes = 0;
       m_strategy.for_each_handle_in_group(gid, [&](uint64_t hid) {
-        if (alaska::Mapping::from_handle_id(hid)->try_set_invalid(false)) handles++;
-        bytes += object_size(hid);
+        auto *m = alaska::Mapping::from_handle_id(hid);
+        uint64_t size = object_size(hid);
+        bytes += size;
+        uint64_t old;
+        if (!m_config.measure || hid == trigger) {
+          if (m->try_update_bits(0, HTE_MASK_PENDING | (m_config.measure ? HTE_MASK_TRACED : 0), &old) &&
+              (old & HTE_MASK_PENDING))
+            handles++;
+          return;
+        }
+        if (m->try_update_bits(HTE_MASK_TRACED, HTE_MASK_PENDING, &old)) {
+          if (old & HTE_MASK_PENDING) handles++;
+          if (!(old & HTE_MASK_TRACED)) {
+            m_stats.prefetch_handles++;
+            m_stats.prefetch_bytes += size;
+          }
+        }
       });
       m_resident[gid] = 1;
       m_nresident++;
@@ -245,7 +290,15 @@ namespace alaska::kbe {
     void evict(uint32_t gid) {
       uint64_t handles = 0;
       m_strategy.for_each_handle_in_group(gid, [&](uint64_t hid) {
-        if (alaska::Mapping::from_handle_id(hid)->try_set_invalid(true)) handles++;
+        uint64_t old;
+        if (!alaska::Mapping::from_handle_id(hid)->try_update_bits(HTE_MASK_PENDING, HTE_MASK_TRACED, &old))
+          return;
+        if (!(old & HTE_MASK_PENDING)) handles++;
+        if (old & HTE_MASK_TRACED) {
+          // Still on probation: prefetched, but never used.
+          m_stats.unused_handles++;
+          m_stats.unused_bytes += object_size(hid);
+        }
       });
       m_resident[gid] = 0;
       m_nresident--;

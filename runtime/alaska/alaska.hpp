@@ -200,23 +200,33 @@ static_assert(ALASKA_SWAP_OFFSET_BITS + ALASKA_SWAP_SIZE_BITS + ALASKA_SWAP_TAG_
       return false;
     }
 
-    // Atomically set or clear the invalid bit of a mapping that holds an object in memory. A free
-    // or swapped out mapping does not change. Another thread can allocate or free this mapping at
-    // the same time: a free writes the free list link, and then the compare and swap fails.
-    // Returns true if the bit changed, and then the object pointer in `ptr`.
-    bool try_set_invalid(bool to, void **ptr = nullptr) {
+    // Atomically set the bits `set` and clear the bits `clear` of a mapping that holds an
+    // object in memory. A free or swapped out mapping does not change. Another thread can
+    // allocate or free this mapping at the same time: a free writes the free list link, and
+    // then the compare and swap fails. Returns true if the value changed, and then the old
+    // value in `old`.
+    bool try_update_bits(uint64_t set, uint64_t clear, uint64_t *old = nullptr) {
       uint64_t v = __atomic_load_n(&this->value, __ATOMIC_RELAXED);
       while (true) {
         if (is_free_value(v)) return false;
         if ((v & HTE_MASK_PENDING) && (v & ALASKA_SWAP_TAG_MASK)) return false;  // swapped out
-        if (HTE_IS_PENDING(v) == to) return false;
-        uint64_t n = to ? (v | HTE_MASK_PENDING) : (v & ~HTE_MASK_PENDING);
+        uint64_t n = (v | set) & ~clear;
+        if (n == v) return false;
         if (__atomic_compare_exchange_n(
                 &this->value, &v, n, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-          if (ptr) *ptr = HTE_GET_POINTER(v);
+          if (old) *old = v;
           return true;
         }
       }
+    }
+
+    // Set or clear the invalid bit (see try_update_bits). Returns true if the bit changed,
+    // and then the object pointer in `ptr`.
+    bool try_set_invalid(bool to, void **ptr = nullptr) {
+      uint64_t old;
+      if (!try_update_bits(to ? HTE_MASK_PENDING : 0, to ? 0 : HTE_MASK_PENDING, &old)) return false;
+      if (ptr) *ptr = HTE_GET_POINTER(old);
+      return true;
     }
 
 

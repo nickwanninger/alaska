@@ -31,6 +31,16 @@
 // That is not a fault. Objects do not move, so the emulation only changes when
 // faults happen.
 //
+// With measure=1, the service also measures the use of each group it brings
+// back. The other members of the group (not the handle that faulted or was
+// allocated) are prefetched: they get the traced bit (60) instead of a clean
+// HTE. Software translation faults on bit 60 too, so the first use of a
+// prefetched handle comes to the service. It counts the handle as used, clears
+// the bit, and the access goes on; this is not a fault. A prefetched handle
+// that is evicted or freed before any use is unused. Runs are slower, but the
+// fault counts do not change. The Yukon HTLB does not read bit 60, so this
+// works only in the emulation.
+//
 // The runtime makes a service if Configuration::kbe or ALASKA_KBE is set (see
 // Config::parse). At exit, rt/init.cpp writes the statistics to the file in
 // ALASKA_KBE_STATS, or to stderr.
@@ -41,8 +51,11 @@ namespace alaska::kbe {
     char strategy[32] = "hid:64";
     // Resident object bytes, in KiB. 0: no limit, so no group is ever evicted.
     uint64_t budget_kb = 0;
+    // Measure the use of prefetched handles (see above).
+    bool measure = false;
 
-    // Parse "strategy=NAME:N,budget_kb=N". Returns false on an error, with a message in `err`.
+    // Parse "strategy=NAME:N,budget_kb=N,measure=0|1". Returns false on an error, with a
+    // message in `err`.
     bool parse(const char *spec, char *err, size_t errlen);
   };
 
@@ -64,6 +77,13 @@ namespace alaska::kbe {
     uint64_t evicted_bytes = 0;        // object bytes of the evicted groups
     uint64_t resident_peak = 0;        // most resident groups at one time
     uint64_t resident_bytes_peak = 0;  // most resident object bytes at one time
+    // measure=1 only. At exit, prefetched = used + unused + still on probation.
+    uint64_t prefetch_handles = 0;  // members brought back with a group, not the trigger
+    uint64_t prefetch_bytes = 0;
+    uint64_t used_handles = 0;  // prefetched, then used before eviction or free
+    uint64_t used_bytes = 0;
+    uint64_t unused_handles = 0;  // prefetched, then evicted or freed with no use
+    uint64_t unused_bytes = 0;
   };
 
   // The interface of the runtime to the service. ServiceImpl<Strategy> in

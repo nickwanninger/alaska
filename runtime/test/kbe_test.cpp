@@ -35,6 +35,9 @@ TEST(KbeConfig, Parse) {
   EXPECT_EQ(c.budget_kb, 100u);
   ASSERT_TRUE(parse("budget_kb=0", c));
   EXPECT_EQ(c.budget_kb, 0u);
+  EXPECT_FALSE(c.measure);
+  ASSERT_TRUE(parse("measure=1", c));
+  EXPECT_TRUE(c.measure);
 }
 
 TEST(KbeConfig, Reject) {
@@ -44,6 +47,8 @@ TEST(KbeConfig, Reject) {
   EXPECT_FALSE(parse("budget_kb", c));
   EXPECT_FALSE(parse("strategy=", c));
   EXPECT_FALSE(parse("group=4", c));
+  EXPECT_FALSE(parse("measure=2", c));
+  EXPECT_FALSE(parse("measure=", c));
 }
 
 TEST(KbeStrategy, Make) {
@@ -312,6 +317,67 @@ TEST_F(KbeTest, CofaultClustersHandlesThatFaultTogether) {
   EXPECT_EQ(after.faults - before.faults, 1u);
   EXPECT_EQ(after.fault_handles - before.fault_handles, 2u);
   EXPECT_FALSE(mapping(b)->fault_pending());
+  expect_consistent();
+}
+
+
+TEST_F(KbeTest, MeasureOffNeverTraces) {
+  start("strategy=hid:4,budget_kb=1");
+  for (int i = 0; i < 256; i++) alloc();
+  fault(live[3]);
+  for (void *h : live) EXPECT_FALSE(mapping(h)->access_traced());
+  EXPECT_EQ(rt->kbe->stats().prefetch_handles, 0u);
+}
+
+
+TEST_F(KbeTest, MeasurePrefetchUseAndWaste) {
+  start("strategy=hid:4,budget_kb=1,measure=1");
+  for (int i = 0; i < 256; i++) alloc();
+  // live[3..6] are HIDs 4 to 7: all four members of one group, which is evicted.
+  uint32_t g = rt->kbe->group_of(mapping(live[3]));
+  for (int i = 3; i < 7; i++) ASSERT_EQ(rt->kbe->group_of(mapping(live[i])), g);
+  ASSERT_TRUE(mapping(live[3])->fault_pending());
+  // The allocations prefetched nothing: each group was new.
+  EXPECT_EQ(rt->kbe->stats().prefetch_handles, 0u);
+
+  // A fault on live[3]: it is valid, the other three are on probation.
+  fault(live[3]);
+  EXPECT_FALSE(mapping(live[3])->access_traced());
+  for (int i = 4; i < 7; i++) {
+    EXPECT_TRUE(mapping(live[i])->access_traced());
+    EXPECT_FALSE(mapping(live[i])->fault_pending());
+  }
+  auto s = rt->kbe->stats();
+  EXPECT_EQ(s.faults, 1u);
+  EXPECT_EQ(s.fault_handles, 4u);
+  EXPECT_EQ(s.prefetch_handles, 3u);
+  EXPECT_EQ(s.prefetch_bytes, 3u * 16);
+
+  // The first use of live[4] is not a fault.
+  fault(live[4]);
+  s = rt->kbe->stats();
+  EXPECT_EQ(s.faults, 1u);
+  EXPECT_EQ(s.used_handles, 1u);
+  EXPECT_EQ(s.used_bytes, 16u);
+  EXPECT_FALSE(mapping(live[4])->access_traced());
+
+  // live[5] is freed while on probation: unused.
+  free_handle(live[5]);
+  EXPECT_EQ(rt->kbe->stats().unused_handles, 1u);
+
+  // Evict the group: live[6] is still on probation, so it is unused too.
+  void *last = live[5];  // was live[6]
+  for (size_t i = 7; i < live.size() && rt->kbe->is_resident(mapping(last)); i++)
+    if (mapping(live[i])->fault_pending()) fault(live[i]);
+  ASSERT_FALSE(rt->kbe->is_resident(mapping(last)));
+  EXPECT_TRUE(mapping(last)->fault_pending());
+  EXPECT_FALSE(mapping(last)->access_traced());
+  s = rt->kbe->stats();
+  EXPECT_GE(s.unused_handles, 2u);
+  // Each prefetched handle is used, unused, or still on probation.
+  uint64_t probation = 0;
+  for (void *h : live) probation += mapping(h)->access_traced();
+  EXPECT_EQ(s.prefetch_handles, s.used_handles + s.unused_handles + probation);
   expect_consistent();
 }
 
