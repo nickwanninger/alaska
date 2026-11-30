@@ -354,6 +354,8 @@ namespace alaska {
       return;
     }
 
+    if (unlikely(runtime.kbe != nullptr)) runtime.kbe->on_free(m);
+
     auto *handle_slab = FTR_EXPR("GetSlab", this->runtime.handle_table.get_slab(m));
     if (unlikely(m->is_swapped_out())) {
       auto *swap = runtime.get_swap_space();

@@ -5,184 +5,314 @@
 
 #include <alaska/core/Runtime.hpp>
 #include <alaska/core/ThreadCache.hpp>
+#include <alaska/handles/ObjectHeader.hpp>
+#include <alaska/kbe/GroupTable.hpp>
 #include <alaska/kbe/Service.hpp>
+
+using alaska::kbe::GroupTable;
 
 static bool parse(const char *spec, alaska::kbe::Config &c) {
   char err[128];
   return c.parse(spec, err, sizeof(err));
 }
 
+static bool strategy_ok(const char *strategy) {
+  char spec[64], err[160];
+  snprintf(spec, sizeof(spec), "strategy=%s", strategy);
+  alaska::kbe::HeapInfo heap;
+  auto *s = alaska::kbe::try_create(spec, heap, err, sizeof(err));
+  if (s) {
+    EXPECT_STREQ(s->strategy_name(), strategy);
+    delete s;
+  }
+  return s != nullptr;
+}
+
 TEST(KbeConfig, Parse) {
   alaska::kbe::Config c;
-  ASSERT_TRUE(parse("group=16,budget=100", c));
-  EXPECT_EQ(c.group_hids, 16u);
-  EXPECT_EQ(c.budget, 100u);
-  ASSERT_TRUE(parse("budget=0", c));
-  EXPECT_EQ(c.budget, 0u);
+  ASSERT_TRUE(parse("strategy=page:4096,budget_kb=100", c));
+  EXPECT_STREQ(c.strategy, "page:4096");
+  EXPECT_EQ(c.budget_kb, 100u);
+  ASSERT_TRUE(parse("budget_kb=0", c));
+  EXPECT_EQ(c.budget_kb, 0u);
 }
 
 TEST(KbeConfig, Reject) {
   alaska::kbe::Config c;
-  EXPECT_FALSE(parse("group=3", c));
-  EXPECT_FALSE(parse("group=0", c));
-  EXPECT_FALSE(parse("budget=x", c));
-  EXPECT_FALSE(parse("budget", c));
-  EXPECT_FALSE(parse("size=4", c));
+  EXPECT_FALSE(parse("budget_kb=x", c));
+  EXPECT_FALSE(parse("budget_kb=", c));
+  EXPECT_FALSE(parse("budget_kb", c));
+  EXPECT_FALSE(parse("strategy=", c));
+  EXPECT_FALSE(parse("group=4", c));
+}
+
+TEST(KbeStrategy, Make) {
+  EXPECT_TRUE(strategy_ok("hid:64"));
+  EXPECT_TRUE(strategy_ok("page:4096"));
+  EXPECT_TRUE(strategy_ok("epoch:8"));
+  EXPECT_TRUE(strategy_ok("cofault:16"));
+  EXPECT_FALSE(strategy_ok("hid"));
+  EXPECT_FALSE(strategy_ok("hid:0"));
+  EXPECT_FALSE(strategy_ok("hid:x"));
+  EXPECT_FALSE(strategy_ok("page:100"));
+  EXPECT_FALSE(strategy_ok("hid:3"));
+  EXPECT_FALSE(strategy_ok("lru:4"));
 }
 
 
-// Groups of 4 handles, at most 2 resident.
+TEST(KbeGroupTable, Membership) {
+  GroupTable t;
+  t.insert(5, 1);
+  t.insert(6, 1);
+  t.insert(7, 2);
+  EXPECT_EQ(t.group_of(5), 1u);
+  EXPECT_EQ(t.members(1), 2u);
+
+  std::vector<uint64_t> seen;
+  t.for_each_member(1, [&](uint64_t hid) { seen.push_back(hid); });
+  EXPECT_EQ(seen.size(), 2u);
+
+  EXPECT_EQ(t.remove(5), 1u);
+  EXPECT_EQ(t.group_of(5), GroupTable::none);
+  EXPECT_EQ(t.members(1), 1u);
+  EXPECT_EQ(t.remove(5), GroupTable::none);
+
+  // Insert moves a member to another group.
+  t.insert(6, 2);
+  EXPECT_EQ(t.members(1), 0u);
+  EXPECT_EQ(t.members(2), 2u);
+  t.remove(6);
+
+  // Remove from the middle and the head of a list.
+  t.insert(8, 2);
+  t.insert(9, 2);
+  t.remove(8);
+  t.remove(9);
+  seen.clear();
+  t.for_each_member(2, [&](uint64_t hid) { seen.push_back(hid); });
+  ASSERT_EQ(seen.size(), 1u);
+  EXPECT_EQ(seen[0], 7u);
+}
+
+
+// A runtime with a service. Objects of 16 bytes; a budget of 1 KiB holds 64 of them.
 class KbeTest : public ::testing::Test {
  public:
-  static alaska::Configuration make_config(void) {
-    alaska::Configuration config;
-    config.kbe = "group=4,budget=2";
-    return config;
+  void TearDown() override {
+    if (rt) {
+      for (void *h : live) tc->hfree(h);
+      rt->del_threadcache(tc);
+      delete rt;
+    }
   }
 
-  void SetUp() override { tc = rt.new_threadcache(); }
-  void TearDown() override { rt.del_threadcache(tc); }
+  void start(const char *spec) {
+    alaska::Configuration config;
+    config.kbe = spec;
+    rt = new alaska::Runtime(config);
+    tc = rt->new_threadcache();
+  }
+
+  void *alloc(void) {
+    void *h = tc->halloc(16);
+    live.push_back(h);
+    return h;
+  }
+
+  void free_handle(void *h) {
+    for (size_t i = 0; i < live.size(); i++) {
+      if (live[i] == h) {
+        live.erase(live.begin() + i);
+        break;
+      }
+    }
+    tc->hfree(h);
+  }
+
+  // A fault, as a translation of an invalid handle makes it.
+  void *fault(void *h) {
+    // The fault function is pure, so a call whose result is not used is removed.
+    void *p = alaska::do_handle_fault_and_translate((uint64_t)h);
+    EXPECT_EQ(p, alaska::Mapping::translate(h));
+    return p;
+  }
 
   static alaska::Mapping *mapping(void *h) { return alaska::Mapping::from_handle(h); }
-  uint64_t group(void *h) { return mapping(h)->handle_id() / 4; }
 
   // Each live handle is invalid if and only if its group is not resident.
-  void expect_consistent(const std::vector<void *> &handles) {
-    for (void *h : handles) {
-      EXPECT_EQ(mapping(h)->fault_pending(), !rt.kbe->is_resident(mapping(h)))
+  void expect_consistent(void) {
+    for (void *h : live) {
+      EXPECT_EQ(mapping(h)->fault_pending(), !rt->kbe->is_resident(mapping(h)))
           << "hid " << mapping(h)->handle_id();
     }
   }
 
-  alaska::Runtime rt{make_config()};
-  alaska::ThreadCache *tc;
+  alaska::Runtime *rt = nullptr;
+  alaska::ThreadCache *tc = nullptr;
+  std::vector<void *> live;
 };
 
 
 TEST_F(KbeTest, Created) {
-  ASSERT_NE(rt.kbe, nullptr);
-  EXPECT_EQ(rt.kbe->config().group_hids, 4u);
-  EXPECT_EQ(rt.kbe->config().budget, 2u);
+  start("strategy=hid:4,budget_kb=1");
+  ASSERT_NE(rt->kbe, nullptr);
+  EXPECT_STREQ(rt->kbe->strategy_name(), "hid:4");
+  EXPECT_EQ(rt->kbe->config().budget_kb, 1u);
+  void *h = alloc();
+  EXPECT_EQ(alaska::ObjectHeader::from(mapping(h))->object_size(), 16u);
 }
 
 
 TEST_F(KbeTest, AllocEvictsOldestGroup) {
-  std::vector<void *> handles;
-  for (int i = 0; i < 16; i++) handles.push_back(tc->halloc(16));
+  start("strategy=hid:4,budget_kb=1");
+  for (int i = 0; i < 256; i++) alloc();
 
-  EXPECT_LE(rt.kbe->resident_groups(), 2u);
-  // The last allocation's group is resident, the first's is not.
-  EXPECT_TRUE(rt.kbe->is_resident(mapping(handles.back())));
-  EXPECT_FALSE(rt.kbe->is_resident(mapping(handles.front())));
-  EXPECT_TRUE(mapping(handles.front())->fault_pending());
-  expect_consistent(handles);
+  EXPECT_LE(rt->kbe->resident_bytes(), 1024u);
+  EXPECT_GT(rt->kbe->resident_bytes(), 1024u - 64u);
+  EXPECT_TRUE(rt->kbe->is_resident(mapping(live.back())));
+  EXPECT_FALSE(rt->kbe->is_resident(mapping(live.front())));
+  EXPECT_TRUE(mapping(live.front())->fault_pending());
+  expect_consistent();
 
-  auto s = rt.kbe->stats();
+  auto s = rt->kbe->stats();
   EXPECT_EQ(s.faults, 0u);
   EXPECT_GT(s.evictions, 0u);
-  EXPECT_EQ(s.alloc_fills, s.evictions + rt.kbe->resident_groups());
-
-  for (void *h : handles) tc->hfree(h);
+  EXPECT_EQ(s.alloc_fills, s.evictions + rt->kbe->resident_groups());
+  EXPECT_LE(s.resident_bytes_peak, 1024u + 16u);
 }
 
 
 TEST_F(KbeTest, FaultMakesGroupResident) {
-  std::vector<void *> handles;
-  for (int i = 0; i < 16; i++) {
-    handles.push_back(tc->halloc(16));
-    *(long *)alaska::Mapping::translate(handles.back()) = i;
-  }
+  start("strategy=hid:4,budget_kb=1");
+  for (int i = 0; i < 256; i++) *(long *)alaska::Mapping::translate(alloc()) = i;
 
-  void *h = handles.front();
+  void *h = live.front();
   ASSERT_TRUE(mapping(h)->fault_pending());
-  uint64_t g = group(h);
+  uint32_t g = rt->kbe->group_of(mapping(h));
   size_t in_group = 0;
-  for (void *o : handles)
-    if (group(o) == g) in_group++;
+  for (void *o : live) in_group += rt->kbe->group_of(mapping(o)) == g;
 
   // The fault returns the object (with the offset), and the data did not change.
   void *p = alaska::do_handle_fault_and_translate((uint64_t)h + 8);
   EXPECT_EQ(p, (void *)((uint64_t)alaska::Mapping::translate(h) + 8));
-  EXPECT_EQ(*(long *)alaska::Mapping::translate(h), 0);
+  EXPECT_TRUE(rt->kbe->is_resident(mapping(h)));
+  for (void *o : live)
+    if (rt->kbe->group_of(mapping(o)) == g) EXPECT_FALSE(mapping(o)->fault_pending());
+  expect_consistent();
+  EXPECT_LE(rt->kbe->resident_bytes(), 1024u);
 
-  EXPECT_TRUE(rt.kbe->is_resident(mapping(h)));
-  for (void *o : handles)
-    if (group(o) == g) EXPECT_FALSE(mapping(o)->fault_pending());
-  expect_consistent(handles);
-
-  auto s = rt.kbe->stats();
+  auto s = rt->kbe->stats();
   EXPECT_EQ(s.faults, 1u);
   EXPECT_EQ(s.fault_handles, in_group);
-  EXPECT_EQ(s.fault_bytes, in_group * alaska::ObjectHeader::from(mapping(h))->object_size());
+  EXPECT_EQ(s.fault_bytes, in_group * 16);
   EXPECT_EQ(s.spurious_faults, 0u);
 
-  for (int i = 0; i < 16; i++) EXPECT_EQ(*(long *)alaska::Mapping::translate(handles[i]), i);
-  for (void *o : handles) tc->hfree(o);
+  for (int i = 0; i < 256; i++) EXPECT_EQ(*(long *)alaska::Mapping::translate(live[i]), i);
 }
 
 
-TEST_F(KbeTest, EvictionSkipsFreeMappings) {
-  std::vector<void *> handles;
-  for (int i = 0; i < 16; i++) handles.push_back(tc->halloc(16));
+TEST_F(KbeTest, FreeLeavesGroupAndEvictionSkipsIt) {
+  start("strategy=hid:4,budget_kb=1");
+  for (int i = 0; i < 256; i++) alloc();
 
-  // Free a handle in the newest group, which is resident.
-  void *freed = handles.back();
+  // Free a handle in the newest group, which is resident and has another member.
+  void *member = live[live.size() - 2];
+  void *freed = live[live.size() - 3];
   auto *fm = mapping(freed);
-  uint64_t g = group(freed);
-  ASSERT_TRUE(rt.kbe->is_resident(fm));
-  tc->hfree(freed);
-  handles.pop_back();
+  uint32_t g = rt->kbe->group_of(fm);
+  ASSERT_EQ(rt->kbe->group_of(mapping(member)), g);
+  ASSERT_TRUE(rt->kbe->is_resident(fm));
+  uint64_t before = rt->kbe->resident_bytes();
+  free_handle(freed);
   ASSERT_TRUE(fm->is_free());
+  // hid:N groups are implicit, so the free HID still maps to g; its bytes leave.
+  EXPECT_EQ(rt->kbe->resident_bytes(), before - 16);
 
-  // Fault in two old groups. With a budget of 2, this evicts group g.
-  std::vector<uint64_t> faulted;
-  for (void *h : handles) {
-    if (faulted.size() == 2) break;
-    if (!mapping(h)->fault_pending()) continue;
-    bool seen = false;
-    for (uint64_t f : faulted) seen |= f == group(h);
-    if (seen) continue;
-    faulted.push_back(group(h));
-    // The fault function is pure, so a call whose result is not used is removed.
-    void *p = alaska::do_handle_fault_and_translate((uint64_t)h);
-    EXPECT_EQ(p, alaska::Mapping::translate(h));
+  // Fault in old groups until group g is evicted.
+  for (void *h : live) {
+    if (!rt->kbe->is_resident(mapping(member))) break;
+    if (mapping(h)->fault_pending()) fault(h);
   }
-  ASSERT_EQ(faulted.size(), 2u);
-  ASSERT_FALSE(rt.kbe->is_resident(fm));
+  ASSERT_FALSE(rt->kbe->is_resident(mapping(member)));
+  EXPECT_TRUE(mapping(member)->fault_pending());
 
-  // The free mapping did not change, and the other handles of g are invalid.
+  // The free mapping did not change, and the free list works.
   EXPECT_TRUE(fm->is_free());
-  for (void *h : handles)
-    if (group(h) == g) EXPECT_TRUE(mapping(h)->fault_pending());
-  expect_consistent(handles);
-
-  // The free list still works: the next allocation can reuse fm.
-  void *again = tc->halloc(16);
-  ASSERT_NE(again, nullptr);
+  void *again = alloc();
   EXPECT_FALSE(mapping(again)->fault_pending());
-  EXPECT_TRUE(rt.kbe->is_resident(mapping(again)));
-  handles.push_back(again);
-  expect_consistent(handles);
-
-  for (void *h : handles) tc->hfree(h);
+  EXPECT_TRUE(rt->kbe->is_resident(mapping(again)));
+  expect_consistent();
 }
 
 
-TEST(KbeNoBudget, CountsResidentGroups) {
-  alaska::Configuration config;
-  config.kbe = "group=4,budget=0";
-  alaska::Runtime rt(config);
-  auto *tc = rt.new_threadcache();
-  std::vector<void *> handles;
-  for (int i = 0; i < 16; i++) handles.push_back(tc->halloc(16));
-  // HIDs 1 to 16 are in groups 0 to 4, and nothing is evicted.
-  EXPECT_EQ(rt.kbe->resident_groups(), 5u);
-  auto s = rt.kbe->stats();
+TEST_F(KbeTest, NoBudgetNeverEvicts) {
+  start("strategy=hid:4,budget_kb=0");
+  for (int i = 0; i < 16; i++) alloc();
+  // HIDs 1 to 16 are in groups 1 to 5 (hid / 4 + 1).
+  EXPECT_EQ(rt->kbe->resident_groups(), 5u);
+  EXPECT_EQ(rt->kbe->resident_bytes(), 16u * 16);
+  auto s = rt->kbe->stats();
   EXPECT_EQ(s.resident_peak, 5u);
   EXPECT_EQ(s.evictions, 0u);
-  for (void *h : handles) EXPECT_FALSE(alaska::Mapping::from_handle(h)->fault_pending());
-  for (void *h : handles) tc->hfree(h);
-  rt.del_threadcache(tc);
+  expect_consistent();
+}
+
+
+TEST_F(KbeTest, PageGroupsObjectsByAddress) {
+  start("strategy=page:4096,budget_kb=0");
+  for (int i = 0; i < 1024; i++) alloc();
+  uintptr_t base = (uintptr_t)rt->heap.base_pointer();
+  for (void *h : live) {
+    uintptr_t obj = (uintptr_t)alaska::Mapping::translate(h);
+    EXPECT_EQ(rt->kbe->group_of(mapping(h)), (obj - base) / 4096 + 1);
+  }
+}
+
+
+TEST_F(KbeTest, EpochGroupsByAllocationOrder) {
+  start("strategy=epoch:4,budget_kb=0");
+  for (int i = 0; i < 8; i++) alloc();
+  for (int i = 0; i < 8; i++) EXPECT_EQ(rt->kbe->group_of(mapping(live[i])), (uint32_t)(i / 4 + 1));
+  // A reused HID joins the group of its new allocation, not its old group.
+  auto *m = mapping(live[0]);
+  free_handle(live[0]);
+  void *again = alloc();
+  ASSERT_EQ(mapping(again), m);
+  EXPECT_EQ(rt->kbe->group_of(m), 3u);
+}
+
+
+TEST_F(KbeTest, CofaultClustersHandlesThatFaultTogether) {
+  // Each handle starts alone; 64 resident singletons fit the budget.
+  start("strategy=cofault:2,budget_kb=1");
+  for (int i = 0; i < 256; i++) alloc();
+  void *a = live[0], *b = live[1], *c = live[2];
+  ASSERT_TRUE(mapping(a)->fault_pending());
+  ASSERT_NE(rt->kbe->group_of(mapping(a)), rt->kbe->group_of(mapping(b)));
+
+  // a and b fault one after the other: they join one cluster. c starts the next.
+  fault(a);
+  fault(b);
+  fault(c);
+  EXPECT_EQ(rt->kbe->group_of(mapping(a)), rt->kbe->group_of(mapping(b)));
+  EXPECT_NE(rt->kbe->group_of(mapping(a)), rt->kbe->group_of(mapping(c)));
+  EXPECT_EQ(rt->kbe->stats().moves, 3u);
+  expect_consistent();
+
+  // Evict the cluster: fault in other handles.
+  for (int i = 3; i < 256 && rt->kbe->is_resident(mapping(a)); i++)
+    if (mapping(live[i])->fault_pending()) fault(live[i]);
+  ASSERT_TRUE(mapping(a)->fault_pending());
+  ASSERT_TRUE(mapping(b)->fault_pending());
+
+  // One fault on a brings b back too.
+  auto before = rt->kbe->stats();
+  fault(a);
+  auto after = rt->kbe->stats();
+  EXPECT_EQ(after.faults - before.faults, 1u);
+  EXPECT_EQ(after.fault_handles - before.fault_handles, 2u);
+  EXPECT_FALSE(mapping(b)->fault_pending());
+  expect_consistent();
 }
 
 

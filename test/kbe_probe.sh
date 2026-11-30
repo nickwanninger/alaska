@@ -47,12 +47,19 @@ for variant in hoist nohoist; do
   done
 done
 
-# kbe_service: 4096 handles with HIDs 1 to 4096, walked 3 times. With group=64
-# they fill 65 groups. A budget below the group count faults once per group
-# per pass; each pass makes all 4096 handles valid again.
+# kbe_service: 4096 objects of 16 bytes (64 KiB) with HIDs 1 to 4096, walked
+# 3 times in allocation order. budget_kb=64 holds all of them; budget_kb=63
+# does not, so FIFO eviction faults once per group per pass:
+#   hid:64     65 groups (HID 0 is not an object)  -> 3 * 65
+#   epoch:64   64 groups                           -> 3 * 64
+#   hid:1      4096 groups                         -> 3 * 4096
+#   hid:4096   2 groups, the first over the budget -> 3 * 2
+#   page:4096  25 pages of the heap (budget 32 KiB) -> 3 * 25
+#   cofault:64 pass 1 faults each handle and learns 64 clusters -> 4096 + 2 * 64
+# Each pass makes all 4096 handles valid again: 12288 fault_handles.
 "$prefix/bin/alaska" -O3 "$dir/kbe_service.c" -o "$out/service" > "$out/service.build.log" 2>&1 || exit 1
 echo
-printf '%-22s %7s %13s %-6s\n' spec faults fault_handles result
+printf '%-36s %7s %13s %-6s\n' spec faults fault_handles result
 while read -r spec want_faults want_handles; do
   ALASKA_KBE="$spec" ALASKA_KBE_STATS="$out/service.stats" LD_LIBRARY_PATH="$prefix/lib" \
     "$out/service" > "$out/service.out" 2>&1
@@ -62,14 +69,16 @@ while read -r spec want_faults want_handles; do
   [ "$(cat "$out/service.out")" = "service 25159680" ] || verdict=FAIL
   [ "$faults" = "$want_faults" ] && [ "$handles" = "$want_handles" ] || verdict=FAIL
   [ $verdict = PASS ] || fail=1
-  printf '%-22s %7s %13s %-6s\n' "$spec" "$faults" "$handles" "$verdict"
+  printf '%-36s %7s %13s %-6s\n' "$spec" "$faults" "$handles" "$verdict"
 done <<'CASES'
-group=64,budget=0 0 0
-group=64,budget=65 0 0
-group=64,budget=64 195 12288
-group=64,budget=8 195 12288
-group=1,budget=4096 0 0
-group=1,budget=4095 12288 12288
-group=4096,budget=1 6 12288
+strategy=hid:64,budget_kb=0 0 0
+strategy=hid:64,budget_kb=64 0 0
+strategy=hid:64,budget_kb=63 195 12288
+strategy=epoch:64,budget_kb=63 192 12288
+strategy=hid:1,budget_kb=64 0 0
+strategy=hid:1,budget_kb=63 12288 12288
+strategy=hid:4096,budget_kb=63 6 12288
+strategy=page:4096,budget_kb=32 75 12288
+strategy=cofault:64,budget_kb=63 4224 12288
 CASES
 exit $fail

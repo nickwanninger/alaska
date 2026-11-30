@@ -69,7 +69,11 @@ namespace alaska {
     this->barrier_manager = &global_nop_barrier_manager;
 
     const char *kbe_spec = config.kbe ? config.kbe : getenv("ALASKA_KBE");
-    if (kbe_spec != nullptr && kbe_spec[0] != '\0') this->kbe = alaska::kbe::create(kbe_spec);
+    if (kbe_spec != nullptr && kbe_spec[0] != '\0') {
+      alaska::kbe::HeapInfo info;
+      info.heap_base = (uintptr_t)heap.base_pointer();
+      this->kbe = alaska::kbe::create(kbe_spec, info);
+    }
 
     log_debug("Created a new Alaska Runtime @ %p", this);
     atomic_set(runtime_initialized, true);

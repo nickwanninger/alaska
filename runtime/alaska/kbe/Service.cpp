@@ -9,8 +9,10 @@
  * and modify it as specified in the file "LICENSE".
  */
 #include <alaska/kbe/Service.hpp>
-#include <alaska/handles/HandleTable.hpp>
+#include <alaska/kbe/Strategy.hpp>
 #include <alaska/handles/ObjectHeader.hpp>
+#include <ck/lock.h>
+#include <ck/ring.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -42,23 +44,21 @@ namespace alaska::kbe {
       size_t klen = eq - p;
       const char *val = eq + 1;
       size_t vlen = len - klen - 1;
-      uint64_t v;
-      if (!parse_u64(val, vlen, &v)) {
-        snprintf(err, errlen, "'%.*s' is not a number", (int)vlen, val);
-        return false;
-      }
 
-      if (klen == 5 && !strncmp(p, "group", 5)) {
-        if (v == 0 || (v & (v - 1)) != 0 || v > HandleTable::slab_capacity) {
-          snprintf(err, errlen, "group=%lu must be a power of two from 1 to %zu", v,
-                   HandleTable::slab_capacity);
+      if (klen == 8 && !strncmp(p, "strategy", 8)) {
+        if (vlen == 0 || vlen >= sizeof(strategy)) {
+          snprintf(err, errlen, "strategy '%.*s' is empty or too long", (int)vlen, val);
           return false;
         }
-        group_hids = v;
-      } else if (klen == 6 && !strncmp(p, "budget", 6)) {
-        budget = v;
+        memcpy(strategy, val, vlen);
+        strategy[vlen] = '\0';
+      } else if (klen == 9 && !strncmp(p, "budget_kb", 9)) {
+        if (!parse_u64(val, vlen, &budget_kb)) {
+          snprintf(err, errlen, "budget_kb '%.*s' is not a number", (int)vlen, val);
+          return false;
+        }
       } else {
-        snprintf(err, errlen, "unknown key '%.*s'", (int)klen, p);
+        snprintf(err, errlen, "unknown key '%.*s' (strategy, budget_kb)", (int)klen, p);
         return false;
       }
       p += len;
@@ -68,132 +68,267 @@ namespace alaska::kbe {
   }
 
 
-  Service *create(const char *spec) {
-    Config config;
-    char err[128];
-    if (!config.parse(spec, err, sizeof(err))) {
-      fprintf(stderr, "ALASKA_KBE='%s': %s\n", spec, err);
-      abort();
-    }
-    return new Service(config);
-  }
-
-
-  static void *map_zeroed(size_t bytes) {
-    void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                   -1, 0);
-    if (p == MAP_FAILED) {
-      perror("alaska kbe: mmap");
-      abort();
-    }
-    return p;
-  }
-
-
-  Service::Service(const Config &config)
-      : m_config(config)
-      , m_fifo(config.budget) {
-    m_ngroups = HandleTable::handle_count / m_config.group_hids + 1;
-    m_resident = (uint8_t *)map_zeroed(m_ngroups);
-  }
-
-
-  Service::~Service() {
-    munmap(m_resident, m_ngroups);
-  }
-
-
-  uint64_t Service::group_of(alaska::Mapping *m) const {
-    return (uint64_t)m->handle_id() / m_config.group_hids;
-  }
-
-
-  uint64_t Service::set_group_invalid(uint64_t gid, bool invalid, uint64_t *bytes) {
-    // A group is inside one slab, and a slab is mapped if any of its handles exists.
-    auto *first = alaska::Mapping::from_handle_id(gid * m_config.group_hids);
-    uint64_t changed = 0;
-    for (uint64_t i = 0; i < m_config.group_hids; i++) {
-      auto *m = first + i;
-      // The first entry of a slab holds the slab pointer, not an object.
-      if ((uintptr_t)m % HandleTable::slab_size == 0) continue;
-      void *ptr;
-      if (m->try_set_invalid(invalid, &ptr)) {
-        changed++;
-        if (bytes) *bytes += alaska::ObjectHeader::from(ptr)->object_size();
-      }
-    }
-    return changed;
-  }
-
-
-  bool Service::make_resident(uint64_t gid, uint64_t *handles, uint64_t *bytes) {
-    *handles = set_group_invalid(gid, false, bytes);
-    if (m_resident[gid]) return false;
-
-    m_resident[gid] = 1;
-    m_nresident++;
-    if (m_config.budget > 0) {
-      if (m_fifo.is_full()) {
-        uint64_t victim = m_fifo.pop();
-        m_resident[victim] = 0;
-        m_nresident--;
-        m_stats.evictions++;
-        m_stats.evicted_handles += set_group_invalid(victim, true, nullptr);
-      }
-      m_fifo.push(gid);
-    }
-    if (m_nresident > m_stats.resident_peak) m_stats.resident_peak = m_nresident;
-    return true;
-  }
-
-
-  void Service::on_alloc(alaska::Mapping *m) {
-    ck::scoped_lock l(m_lock);
-    uint64_t handles = 0, bytes = 0;
-    if (make_resident(group_of(m), &handles, &bytes)) {
-      m_stats.alloc_fills++;
-      m_stats.alloc_fill_handles += handles;
-    }
-  }
-
-
-  void Service::on_fault(alaska::Mapping *m) {
-    ck::scoped_lock l(m_lock);
-    uint64_t handles = 0, bytes = 0;
-    m_stats.faults++;
-    if (!make_resident(group_of(m), &handles, &bytes)) m_stats.spurious_faults++;
-    m_stats.fault_handles += handles;
-    m_stats.fault_bytes += bytes;
-  }
-
-
-  Stats Service::stats(void) {
-    ck::scoped_lock l(m_lock);
-    return m_stats;
-  }
-
-
-  uint64_t Service::resident_groups(void) {
-    ck::scoped_lock l(m_lock);
-    return m_nresident;
-  }
-
-
-  bool Service::is_resident(alaska::Mapping *m) {
-    ck::scoped_lock l(m_lock);
-    return m_resident[group_of(m)] != 0;
-  }
-
-
   void Service::print_stats(FILE *out) {
     Stats s = stats();
     fprintf(out,
-            "ALASKA_KBE group=%lu budget=%lu faults=%lu fault_handles=%lu fault_bytes=%lu "
-            "spurious_faults=%lu alloc_fills=%lu alloc_fill_handles=%lu evictions=%lu "
-            "evicted_handles=%lu resident_peak=%lu\n",
-            m_config.group_hids, m_config.budget, s.faults, s.fault_handles, s.fault_bytes,
-            s.spurious_faults, s.alloc_fills, s.alloc_fill_handles, s.evictions,
-            s.evicted_handles, s.resident_peak);
+            "ALASKA_KBE strategy=%s budget_kb=%lu faults=%lu fault_handles=%lu fault_bytes=%lu "
+            "spurious_faults=%lu moves=%lu alloc_fills=%lu alloc_fill_handles=%lu evictions=%lu "
+            "evicted_handles=%lu evicted_bytes=%lu resident_peak=%lu resident_bytes_peak=%lu\n",
+            strategy_name(), m_config.budget_kb, s.faults, s.fault_handles, s.fault_bytes,
+            s.spurious_faults, s.moves, s.alloc_fills, s.alloc_fill_handles, s.evictions,
+            s.evicted_handles, s.evicted_bytes, s.resident_peak, s.resident_bytes_peak);
+  }
+
+
+  static uint64_t object_size(uint64_t hid) {
+    return alaska::ObjectHeader::from(alaska::Mapping::from_handle_id(hid))->object_size();
+  }
+
+
+  // The service for one strategy S (see Strategy.hpp for its members). One
+  // lock covers all state; the strategy is called with it held.
+  template <typename S>
+  class ServiceImpl final : public Service {
+   public:
+    // The strategy is made in place from `args` (a GroupTable cannot move).
+    template <typename... Args>
+    explicit ServiceImpl(const Config &config, Args... args)
+        : Service(config)
+        , m_strategy(args...)
+        , m_budget_bytes(config.budget_kb * 1024)
+        , m_fifo(GroupTable::max_groups) {
+      m_resident = map<uint8_t>(GroupTable::max_groups);
+      m_group_bytes = map<uint64_t>(GroupTable::max_groups);
+    }
+
+    ~ServiceImpl() override {
+      munmap(m_resident, GroupTable::max_groups * sizeof(uint8_t));
+      munmap(m_group_bytes, GroupTable::max_groups * sizeof(uint64_t));
+    }
+
+    void on_alloc(alaska::Mapping *m) override {
+      uint64_t hid = m->handle_id();
+      void *object = m->get_pointer();
+      uint64_t size = alaska::ObjectHeader::from(object)->object_size();
+
+      ck::scoped_lock l(m_lock);
+      uint32_t gid = m_strategy.on_alloc(hid, object, size);
+      if (m_resident[gid]) {
+        add_bytes(gid, size);
+      } else {
+        uint64_t handles = make_resident(gid);
+        m_stats.alloc_fills++;
+        m_stats.alloc_fill_handles += handles;
+      }
+      fit_budget(gid);
+    }
+
+    void on_free(alaska::Mapping *m) override {
+      uint64_t hid = m->handle_id();
+      ck::scoped_lock l(m_lock);
+      uint32_t gid = m_strategy.group_of(hid);
+      if (gid != GroupTable::none && m_resident[gid]) sub_bytes(gid, object_size(hid));
+      m_strategy.on_free(hid);
+    }
+
+    void on_fault(alaska::Mapping *m) override {
+      uint64_t hid = m->handle_id();
+      ck::scoped_lock l(m_lock);
+      m_stats.faults++;
+      uint32_t gid = m_strategy.group_of(hid);
+      if (gid == GroupTable::none || m_resident[gid]) {
+        // Not from an eviction (for example ALASKA_CTL_MARK_FOR_FAULT): let the access go on.
+        m->try_set_invalid(false);
+        m_stats.spurious_faults++;
+        return;
+      }
+      m_stats.fault_handles += make_resident(gid);
+      m_stats.fault_bytes += m_group_bytes[gid];
+      m_strategy.on_fault(hid, *this);
+      // The faulting handle must end valid: if the strategy moved it to a
+      // group that is not resident (a new one), make that group resident.
+      gid = m_strategy.group_of(hid);
+      if (!m_resident[gid]) make_resident(gid);
+      fit_budget(gid);
+    }
+
+    Stats stats(void) override {
+      ck::scoped_lock l(m_lock);
+      return m_stats;
+    }
+
+    uint64_t resident_groups(void) override {
+      ck::scoped_lock l(m_lock);
+      return m_nresident;
+    }
+
+    uint64_t resident_bytes(void) override {
+      ck::scoped_lock l(m_lock);
+      return m_resident_bytes;
+    }
+
+    uint32_t group_of(alaska::Mapping *m) override {
+      ck::scoped_lock l(m_lock);
+      return m_strategy.group_of(m->handle_id());
+    }
+
+    bool is_resident(alaska::Mapping *m) override {
+      ck::scoped_lock l(m_lock);
+      return m_resident[m_strategy.group_of(m->handle_id())] != 0;
+    }
+
+    const char *strategy_name(void) const override { return m_strategy.name(); }
+
+    // For the strategy (the lock is held).
+    bool is_resident(uint32_t gid) const { return m_resident[gid] != 0; }
+
+    // Move `hid` to group `gid`. The HTE of `hid` gets the residency of `gid`.
+    void move(uint64_t hid, uint32_t gid) {
+      uint32_t old = m_strategy.group_of(hid);
+      if (old == gid) return;
+      uint64_t size = object_size(hid);
+      if (old != GroupTable::none && m_resident[old]) sub_bytes(old, size);
+      m_strategy.reassign(hid, gid);
+      if (m_resident[gid]) add_bytes(gid, size);
+      alaska::Mapping::from_handle_id(hid)->try_set_invalid(!m_resident[gid]);
+      m_stats.moves++;
+    }
+
+   private:
+    template <typename T>
+    static T *map(uint64_t n) {
+      void *p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      if (p == MAP_FAILED) {
+        perror("alaska kbe: mmap");
+        abort();
+      }
+      return (T *)p;
+    }
+
+    void note_peak(void) {
+      if (m_nresident > m_stats.resident_peak) m_stats.resident_peak = m_nresident;
+      if (m_resident_bytes > m_stats.resident_bytes_peak)
+        m_stats.resident_bytes_peak = m_resident_bytes;
+    }
+
+    void add_bytes(uint32_t gid, uint64_t size) {
+      m_group_bytes[gid] += size;
+      m_resident_bytes += size;
+      note_peak();
+    }
+
+    void sub_bytes(uint32_t gid, uint64_t size) {
+      // Saturate: the bytes of a resident group come from a walk of its
+      // members, and another thread can add a member before its on_alloc.
+      size = size < m_group_bytes[gid] ? size : m_group_bytes[gid];
+      m_group_bytes[gid] -= size;
+      m_resident_bytes -= size;
+    }
+
+    // Make `gid` resident (it is not). Returns the handles that became valid.
+    uint64_t make_resident(uint32_t gid) {
+      uint64_t handles = 0, bytes = 0;
+      m_strategy.for_each_handle_in_group(gid, [&](uint64_t hid) {
+        if (alaska::Mapping::from_handle_id(hid)->try_set_invalid(false)) handles++;
+        bytes += object_size(hid);
+      });
+      m_resident[gid] = 1;
+      m_nresident++;
+      m_group_bytes[gid] = bytes;
+      m_resident_bytes += bytes;
+      m_fifo.push(gid);
+      note_peak();
+      return handles;
+    }
+
+    void evict(uint32_t gid) {
+      uint64_t handles = 0;
+      m_strategy.for_each_handle_in_group(gid, [&](uint64_t hid) {
+        if (alaska::Mapping::from_handle_id(hid)->try_set_invalid(true)) handles++;
+      });
+      m_resident[gid] = 0;
+      m_nresident--;
+      m_resident_bytes -= m_group_bytes[gid];
+      m_stats.evictions++;
+      m_stats.evicted_handles += handles;
+      m_stats.evicted_bytes += m_group_bytes[gid];
+      m_group_bytes[gid] = 0;
+    }
+
+    // Evict the oldest groups, but not `keep`, until the resident bytes fit the budget.
+    void fit_budget(uint32_t keep) {
+      if (m_budget_bytes == 0) return;
+      // Each resident group is in the FIFO once, so one pass looks at each at most once.
+      size_t n = m_fifo.size();
+      while (m_resident_bytes > m_budget_bytes && n-- > 0) {
+        uint32_t victim = m_fifo.pop();
+        if (victim == keep) {
+          m_fifo.push(victim);
+          continue;
+        }
+        evict(victim);
+      }
+    }
+
+    S m_strategy;
+    uint64_t m_budget_bytes;
+    ck::mutex m_lock;
+    Stats m_stats;
+    uint8_t *m_resident = nullptr;     // per group: resident or not
+    uint64_t *m_group_bytes = nullptr;  // per resident group: object bytes
+    uint64_t m_nresident = 0;
+    uint64_t m_resident_bytes = 0;
+    ck::ring<uint32_t> m_fifo;  // the resident groups, oldest first
+  };
+
+
+  Service *try_create(const char *spec, const HeapInfo &heap, char *err, size_t errlen) {
+    Config config;
+    if (!config.parse(spec, err, errlen)) return nullptr;
+
+    // The strategy spec is "name:N".
+    const char *s = config.strategy;
+    const char *colon = strchr(s, ':');
+    uint64_t n = 0;
+    if (!colon || !parse_u64(colon + 1, strlen(colon + 1), &n) || n == 0) {
+      snprintf(err, errlen, "strategy '%s' needs a number > 0: name:N", s);
+      return nullptr;
+    }
+    size_t len = colon - s;
+    auto is = [&](const char *name) { return strlen(name) == len && !strncmp(s, name, len); };
+    bool pow2 = (n & (n - 1)) == 0;
+
+    if (is("hid")) {
+      if (!pow2 || n > alaska::HandleTable::slab_capacity) {
+        snprintf(err, errlen, "hid:%lu must be a power of two from 1 to %zu", n,
+                 alaska::HandleTable::slab_capacity);
+        return nullptr;
+      }
+      return new ServiceImpl<HidStrategy>(config, n);
+    }
+    if (is("page")) {
+      if (!pow2 || n < 16) {
+        snprintf(err, errlen, "page:%lu must be a power of two >= 16", n);
+        return nullptr;
+      }
+      return new ServiceImpl<PageStrategy>(config, n, heap.heap_base);
+    }
+    if (is("epoch")) return new ServiceImpl<EpochStrategy>(config, n);
+    if (is("cofault")) return new ServiceImpl<CofaultStrategy>(config, n);
+    snprintf(err, errlen, "unknown strategy '%.*s' (hid, page, epoch, cofault)", (int)len, s);
+    return nullptr;
+  }
+
+
+  Service *create(const char *spec, const HeapInfo &heap) {
+    char err[160];
+    Service *service = try_create(spec, heap, err, sizeof(err));
+    if (service == nullptr) {
+      fprintf(stderr, "ALASKA_KBE='%s': %s\n", spec, err);
+      abort();
+    }
+    return service;
   }
 
 }  // namespace alaska::kbe

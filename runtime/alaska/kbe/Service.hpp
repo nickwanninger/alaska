@@ -10,24 +10,22 @@
  */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <alaska/alaska.hpp>
-#include <ck/lock.h>
-#include <ck/ring.h>
-
-namespace alaska {
-  class HandleTable;
-}
 
 // Software emulation of handle faults (kernel bypass exceptions on Yukon).
 //
-// The service is a fake virtual memory system over handles. It puts handles
-// into groups. A group is resident or not. Each handle of a group that is not
-// resident has the invalid bit (63) in its HTE, so a translation of it faults.
-// A fault makes the group of the handle resident, and every handle in the
-// group becomes valid again. When more groups are resident than the budget
-// allows, the oldest resident group is evicted (FIFO).
+// The service is a fake virtual memory system over handles. A strategy
+// (Strategy.hpp) decides which handles are in one group. A group is resident
+// or not. Each handle of a group that is not resident has the invalid bit (63)
+// in its HTE, so a translation of it faults. A fault makes the group of the
+// handle resident, and every handle in the group becomes valid again. The
+// budget is in object bytes: while the resident groups hold more bytes than
+// the budget, the oldest resident group is evicted (FIFO), and its handles
+// become invalid. The budget is the same for each strategy, so their fault
+// counts compare.
 //
 // A new allocation makes its group resident, as a first touch of a page does.
 // That is not a fault. Objects do not move, so the emulation only changes when
@@ -39,65 +37,68 @@ namespace alaska {
 namespace alaska::kbe {
 
   struct Config {
-    // HIDs per group: a power of two, at most one handle slab.
-    uint64_t group_hids = 64;
-    // Resident groups. 0: no limit, so no group is ever evicted.
-    uint64_t budget = 0;
+    // The strategy spec "name:N", for example "hid:64" (Strategy.hpp).
+    char strategy[32] = "hid:64";
+    // Resident object bytes, in KiB. 0: no limit, so no group is ever evicted.
+    uint64_t budget_kb = 0;
 
-    // Parse "group=N,budget=N". Returns false on an error, with a message in `err`.
+    // Parse "strategy=NAME:N,budget_kb=N". Returns false on an error, with a message in `err`.
     bool parse(const char *spec, char *err, size_t errlen);
   };
 
-  struct Stats {
-    uint64_t faults = 0;              // calls to on_fault
-    uint64_t fault_handles = 0;       // handles made valid by faults
-    uint64_t fault_bytes = 0;         // object bytes made valid by faults
-    uint64_t spurious_faults = 0;     // faults on a group that was already resident
-    uint64_t alloc_fills = 0;         // groups made resident by an allocation
-    uint64_t alloc_fill_handles = 0;  // handles made valid by alloc fills
-    uint64_t evictions = 0;           // groups evicted
-    uint64_t evicted_handles = 0;     // handles made invalid by evictions
-    uint64_t resident_peak = 0;       // most resident groups at one time (also with no budget)
+  // Facts about the runtime that a strategy can use.
+  struct HeapInfo {
+    uintptr_t heap_base = 0;  // start of the object heap
   };
 
-  class Service final : public alaska::InternalHeapAllocated {
+  struct Stats {
+    uint64_t faults = 0;               // calls to on_fault
+    uint64_t fault_handles = 0;        // handles made valid by faults
+    uint64_t fault_bytes = 0;          // object bytes of the groups that faults made resident
+    uint64_t spurious_faults = 0;      // faults on a group that was already resident
+    uint64_t moves = 0;                // handles that the strategy moved to another group
+    uint64_t alloc_fills = 0;          // groups made resident by an allocation
+    uint64_t alloc_fill_handles = 0;   // handles made valid by alloc fills
+    uint64_t evictions = 0;            // groups evicted
+    uint64_t evicted_handles = 0;      // handles made invalid by evictions
+    uint64_t evicted_bytes = 0;        // object bytes of the evicted groups
+    uint64_t resident_peak = 0;        // most resident groups at one time
+    uint64_t resident_bytes_peak = 0;  // most resident object bytes at one time
+  };
+
+  // The interface of the runtime to the service. ServiceImpl<Strategy> in
+  // Service.cpp implements it, so the strategy calls are not virtual.
+  class Service : public alaska::InternalHeapAllocated {
    public:
-    explicit Service(const Config &config);
-    ~Service();
+    virtual ~Service() = default;
 
-    // `m` holds a new object: make its group resident.
-    void on_alloc(alaska::Mapping *m);
+    // `m` holds a new object: put it in a group, and make the group resident.
+    virtual void on_alloc(alaska::Mapping *m) = 0;
+    // `m` is about to be freed: it leaves its group.
+    virtual void on_free(alaska::Mapping *m) = 0;
     // A translation of `m` faulted: make its group resident. `m` is valid at return.
-    void on_fault(alaska::Mapping *m);
+    virtual void on_fault(alaska::Mapping *m) = 0;
 
-    Stats stats(void);
-    uint64_t resident_groups(void);
-    bool is_resident(alaska::Mapping *m);
+    virtual Stats stats(void) = 0;
+    virtual uint64_t resident_groups(void) = 0;
+    virtual uint64_t resident_bytes(void) = 0;
+    virtual uint32_t group_of(alaska::Mapping *m) = 0;
+    virtual bool is_resident(alaska::Mapping *m) = 0;
+    virtual const char *strategy_name(void) const = 0;
+
     const Config &config(void) const { return m_config; }
-
-    // One line: "ALASKA_KBE group=.. budget=.. faults=.. ...".
+    // One line: "ALASKA_KBE strategy=.. budget_kb=.. faults=.. ...".
     void print_stats(FILE *out);
 
-   private:
-    uint64_t group_of(alaska::Mapping *m) const;
-    // Set or clear the invalid bit of each handle in the group. Returns the
-    // number of handles that changed, and adds their object bytes to `bytes`.
-    uint64_t set_group_invalid(uint64_t gid, bool invalid, uint64_t *bytes);
-    // Make `gid` resident and evict groups over the budget. The lock is held.
-    // Returns false if the group was already resident.
-    bool make_resident(uint64_t gid, uint64_t *handles, uint64_t *bytes);
-
+   protected:
+    explicit Service(const Config &config)
+        : m_config(config) {}
     Config m_config;
-    ck::mutex m_lock;
-    Stats m_stats;
-
-    uint64_t m_ngroups = 0;
-    uint8_t *m_resident = nullptr;  // one flag per group (mmap, lazily backed)
-    uint64_t m_nresident = 0;       // resident groups
-    // The resident groups, oldest first. Empty if there is no budget.
-    ck::ring<uint64_t> m_fifo;
   };
 
-  // Make a service from a spec string (see Config::parse). Aborts on a bad spec.
-  Service *create(const char *spec);
+  // Make a service from a spec string (see Config::parse). Returns nullptr on
+  // an error, with a message in `err`.
+  Service *try_create(const char *spec, const HeapInfo &heap, char *err, size_t errlen);
+  // The same, but aborts on an error.
+  Service *create(const char *spec, const HeapInfo &heap);
 }  // namespace alaska::kbe
