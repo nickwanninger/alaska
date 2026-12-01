@@ -8,6 +8,7 @@
 #include <alaska/handles/ObjectHeader.hpp>
 #include <alaska/kbe/CohortTable.hpp>
 #include <alaska/kbe/Service.hpp>
+#include <alaska/kbe/Strategy.hpp>
 
 using alaska::kbe::CohortTable;
 
@@ -60,12 +61,35 @@ TEST(KbeStrategy, Make) {
   EXPECT_TRUE(strategy_ok("dfs:64"));
   EXPECT_TRUE(strategy_ok("bfs-all:64"));
   EXPECT_TRUE(strategy_ok("dfs-all:64"));
+  EXPECT_TRUE(strategy_ok("sizeclass:64"));
+  EXPECT_TRUE(strategy_ok("site:64"));
+  EXPECT_FALSE(strategy_ok("edge:16"));  // needs measure=1
+  EXPECT_FALSE(strategy_ok("hid:64:5"));
+  EXPECT_FALSE(strategy_ok("gen:64:0"));
   EXPECT_FALSE(strategy_ok("hid"));
   EXPECT_FALSE(strategy_ok("hid:0"));
   EXPECT_FALSE(strategy_ok("hid:x"));
   EXPECT_FALSE(strategy_ok("page:100"));
   EXPECT_FALSE(strategy_ok("hid:3"));
   EXPECT_FALSE(strategy_ok("lru:4"));
+}
+
+TEST(KbeStrategy, MakeWithMeasure) {
+  char err[160];
+  alaska::kbe::HeapInfo heap;
+  auto *s = alaska::kbe::try_create("strategy=edge:16,measure=1", heap, err, sizeof(err));
+  ASSERT_NE(s, nullptr) << err;
+  EXPECT_STREQ(s->strategy_name(), "edge:16");
+  delete s;
+  s = alaska::kbe::try_create("strategy=gen:64:1000", heap, err, sizeof(err));
+  ASSERT_NE(s, nullptr) << err;
+  EXPECT_STREQ(s->strategy_name(), "gen:64:1000");
+  delete s;
+  // The name records the default age.
+  s = alaska::kbe::try_create("strategy=gen:64", heap, err, sizeof(err));
+  ASSERT_NE(s, nullptr) << err;
+  EXPECT_STREQ(s->strategy_name(), "gen:64:65536");
+  delete s;
 }
 
 
@@ -514,6 +538,91 @@ TEST_F(KbeTest, DfsList) {
   for (int i = 0; i < 8; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), c) << "node " << i;
   EXPECT_NE(rt->kbe->cohort_of(mapping(live[8])), c);
   expect_consistent();
+}
+
+
+TEST_F(KbeTest, SizeClassCohorts) {
+  start("strategy=sizeclass:4,budget_kb=0");
+  // Alternate 16 and 48 byte objects: each size class fills its own cohorts.
+  std::vector<void *> small, big;
+  for (int i = 0; i < 16; i++) {
+    void *a = tc->halloc(16), *b = tc->halloc(48);
+    live.push_back(a);
+    live.push_back(b);
+    small.push_back(a);
+    big.push_back(b);
+  }
+  for (int i = 0; i < 16; i++) {
+    EXPECT_EQ(rt->kbe->cohort_of(mapping(small[i])), rt->kbe->cohort_of(mapping(small[i / 4 * 4])));
+    EXPECT_EQ(rt->kbe->cohort_of(mapping(big[i])), rt->kbe->cohort_of(mapping(big[i / 4 * 4])));
+    EXPECT_NE(rt->kbe->cohort_of(mapping(small[i])), rt->kbe->cohort_of(mapping(big[i])));
+  }
+  EXPECT_NE(rt->kbe->cohort_of(mapping(small[0])), rt->kbe->cohort_of(mapping(small[4])));
+}
+
+
+TEST_F(KbeTest, GenYoungFaultBringsNurseryBack) {
+  // No object is 100000 allocations old: each fault is on a young object.
+  start("strategy=gen:8:100000,budget_kb=1");
+  for (int i = 0; i < 256; i++) alloc();
+  link_list(live);
+  ASSERT_TRUE(mapping(live[0])->fault_pending());
+  uint32_t nursery = rt->kbe->cohort_of(mapping(live[0]));
+  fault(live[0]);
+  // The nursery cohort (8 consecutive allocations) comes back as it is.
+  for (int i = 0; i < 8; i++) {
+    EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), nursery) << "node " << i;
+    EXPECT_FALSE(mapping(live[i])->fault_pending()) << "node " << i;
+  }
+  EXPECT_EQ(rt->kbe->stats().moves, 0u);
+  expect_consistent();
+}
+
+
+TEST_F(KbeTest, GenMatureFaultUsesReachability) {
+  // Nodes 0 to 155 are at least 100 allocations old at the end: mature.
+  start("strategy=gen:8:100,budget_kb=1");
+  for (int i = 0; i < 256; i++) alloc();
+  link_list(live);
+  // Node 4 is mature: its cohort is nodes 4 to 11 from the list, not its nursery.
+  fault(live[4]);
+  uint32_t c = rt->kbe->cohort_of(mapping(live[4]));
+  EXPECT_GE(c, alaska::kbe::dynamic_base);
+  for (int i = 4; i < 12; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), c) << "node " << i;
+  // Nodes 0 to 3 were in the nursery of node 4 and stay there.
+  for (int i = 0; i < 4; i++) EXPECT_LT(rt->kbe->cohort_of(mapping(live[i])), alaska::kbe::dynamic_base);
+  expect_consistent();
+}
+
+
+TEST_F(KbeTest, EdgeLearnsFollowedPointers) {
+  start("strategy=edge:8,budget_kb=1,measure=1");
+  for (int i = 0; i < 256; i++) alloc();
+  link_list(live);
+  for (int i = 0; i < 4; i++) ASSERT_TRUE(mapping(live[i])->fault_pending());
+  // Fault on nodes 0, 1, 2 in list order: node 0 points to node 1, node 1 to node 2.
+  fault(live[0]);
+  fault(live[1]);
+  fault(live[2]);
+  uint32_t c = rt->kbe->cohort_of(mapping(live[0]));
+  EXPECT_GE(c, alaska::kbe::dynamic_base);
+  EXPECT_EQ(rt->kbe->cohort_of(mapping(live[1])), c);
+  EXPECT_EQ(rt->kbe->cohort_of(mapping(live[2])), c);
+  // Node 200 does not follow a pointer from the recent nodes: it stays alone.
+  fault(live[200]);
+  EXPECT_LT(rt->kbe->cohort_of(mapping(live[200])), alaska::kbe::dynamic_base);
+  expect_consistent();
+
+  // Evict the learned cohort; one fault brings all three back.
+  for (int i = 3; i < 256 && rt->kbe->is_resident(mapping(live[0])); i++)
+    if (mapping(live[i])->fault_pending()) fault(live[i]);
+  ASSERT_TRUE(mapping(live[1])->fault_pending());
+  auto before = rt->kbe->stats();
+  fault(live[0]);
+  auto after = rt->kbe->stats();
+  EXPECT_EQ(after.faults - before.faults, 1u);
+  EXPECT_FALSE(mapping(live[1])->fault_pending());
+  EXPECT_FALSE(mapping(live[2])->fault_pending());
 }
 
 

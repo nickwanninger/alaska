@@ -16,6 +16,7 @@
 #include <alaska/alaska.hpp>
 #include <alaska/handles/HandleTable.hpp>
 #include <alaska/handles/ObjectHeader.hpp>
+#include <alaska/heaps/SizeClass.hpp>
 #include <sys/mman.h>
 #include <alaska/kbe/CohortTable.hpp>
 
@@ -44,6 +45,9 @@
 //       A handle that moves to a resident cohort becomes valid; to build a new
 //       cohort, call cohorts.open(cid) first. Then the service makes the
 //       cohort of `hid` resident.
+//   template <typename G> void on_touch(uint64_t hid, G &cohorts);
+//       measure=1 only: the first use of `hid`, a prefetched handle. The
+//       strategy can regroup; moves between resident cohorts keep handles valid.
 //   void reassign(uint64_t hid, uint32_t cid);
 //       Only for strategies that call cohorts.move.
 //
@@ -67,6 +71,8 @@ namespace alaska::kbe {
     void on_free(uint64_t) {}
     template <typename G>
     void on_fault(uint64_t, G &) {}
+    template <typename G>
+    void on_touch(uint64_t, G &) {}
   };
 
 
@@ -208,89 +214,83 @@ namespace alaska::kbe {
   };
 
 
-  // bfs:N, dfs:N, bfs-all:N and dfs-all:N - cohorts from pointer reachability. Each new handle
-  // starts alone. A fault makes a new cohort: the faulting handle and the
-  // handles reachable from it through pointers in objects (a conservative walk
-  // of each 8-byte word), up to N members. bfs visits objects breadth first;
-  // dfs visits them depth first, the first pointer word of an object first.
-  // No pointer has more weight than another: which pointers matter depends on
-  // the application. In bfs and dfs, only handles that are not resident join,
-  // as they come back with this fault; the walk goes through resident objects
-  // to reach the ones behind them. In the -all forms, each reachable handle
-  // joins, resident or not, so a cohort does not depend on what was evicted
-  // at the time of the fault. The walk visits up to 4N objects. The members
-  // leave their old cohorts, so cohorts are made again at each fault, and old
-  // ones shrink and go away. Slow: each fault walks up to 4N objects.
-  template <bool DFS, bool ALL>
-  class ReachStrategy final : public TableStrategy {
-   public:
-    explicit ReachStrategy(uint64_t n) {
-      m_n = n;
-      m_limit = 4 * n;
-      // DFS pushes before it checks for a visit, so its stack can hold more.
-      m_capacity = DFS ? 8 * n : m_limit;
-      m_slots = 1;
-      while (m_slots < 2 * m_limit) m_slots <<= 1;
-      m_work = map<uint32_t>(m_capacity);
-      m_seen = map<uint64_t>(m_slots);
-      snprintf(m_name, sizeof(m_name), "%s%s:%lu", DFS ? "dfs" : "bfs", ALL ? "-all" : "", n);
+  template <typename T>
+  inline T *map_array(uint64_t n) {
+    void *p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) {
+      perror("alaska kbe: strategy mmap");
+      abort();
     }
-    ~ReachStrategy() {
+    return (T *)p;
+  }
+
+
+  // The pointer walk of the reachability strategies. It reads each 8-byte
+  // word of an object and takes the live handles in it (a conservative walk).
+  // Memory is fixed at construction.
+  class ReachWalker {
+   public:
+    // Visit at most `limit` objects in one walk.
+    explicit ReachWalker(uint64_t limit) {
+      m_limit = limit;
+      // DFS pushes before it checks for a visit, so its stack can hold more.
+      m_capacity = 2 * limit;
+      m_slots = 1;
+      while (m_slots < 2 * m_capacity) m_slots <<= 1;
+      m_work = map_array<uint32_t>(m_capacity);
+      m_seen = map_array<uint64_t>(m_slots);
+    }
+    ~ReachWalker() {
       munmap(m_work, m_capacity * sizeof(uint32_t));
       munmap(m_seen, m_slots * sizeof(uint64_t));
     }
-    ReachStrategy(const ReachStrategy &) = delete;
-    ReachStrategy &operator=(const ReachStrategy &) = delete;
+    ReachWalker(const ReachWalker &) = delete;
+    ReachWalker &operator=(const ReachWalker &) = delete;
 
-    const char *name(void) const { return m_name; }
-    uint32_t on_alloc(uint64_t hid, void *, size_t) {
-      uint64_t cid = hid + 1;
-      if (cid >= dynamic_base) cohort_overflow(m_name, cid);
-      m_table.insert(hid, (uint32_t)cid);
-      return (uint32_t)cid;
+    // Call fn(o) for each live handle o (a member of `table`) in the object
+    // of `h`, in word order.
+    template <typename Fn>
+    static void for_each_pointer(const CohortTable &table, uint64_t h, Fn fn) {
+      auto *m = alaska::Mapping::from_handle_id(h);
+      alaska::ObjectHeader::from(m)->walk([&](alaska::Mapping *om, alaska::ObjectHeader *) {
+        uint64_t o = om->handle_id();
+        if (o != 0 && o < CohortTable::max_hids && table.cohort_of(o) != CohortTable::none) fn(o);
+      });
     }
 
-    template <typename G>
-    void on_fault(uint64_t hid, G &cohorts) {
-      if (m_next >= CohortTable::max_cohorts) cohort_overflow(m_name, m_next);
-      uint32_t cid = (uint32_t)m_next++;
-      cohorts.open(cid);
+    // Walk from `start`, breadth first or depth first (the first pointer word
+    // of an object first). Call take(h) for each handle reached, `start`
+    // first; take returns true if it took h. Stop after `max` takes or
+    // `limit` visits.
+    template <bool DFS, typename Take>
+    void walk(const CohortTable &table, uint64_t start, uint64_t max, Take take) {
       m_epoch++;
-      uint64_t members = 0;
-
-      // Visit `h`: it joins if it is the faulting handle, if it is not
-      // resident, or always in the -all forms.
-      auto visit = [&](uint64_t h) {
-        if (ALL || h == hid || !cohorts.is_resident(m_table.cohort_of(h))) {
-          cohorts.move(h, cid);
-          members++;
-        }
-      };
-
+      uint64_t taken = 0;
       if (!DFS) {
-        // A queue in m_work; a handle is marked when it is queued.
+        // A queue; a handle is marked when it is queued.
         uint64_t len = 0;
-        see(hid);
-        m_work[len++] = (uint32_t)hid;
-        for (uint64_t i = 0; i < len && members < m_n; i++) {
+        see(start);
+        m_work[len++] = (uint32_t)start;
+        for (uint64_t i = 0; i < len && i < m_limit && taken < max; i++) {
           uint64_t h = m_work[i];
-          visit(h);
-          for_each_pointer(h, [&](uint64_t o) {
+          taken += take(h);
+          for_each_pointer(table, h, [&](uint64_t o) {
             if (len < m_capacity && see(o)) m_work[len++] = (uint32_t)o;
           });
         }
       } else {
-        // A stack in m_work; a handle is marked when it is popped. The children
-        // of an object are pushed in reverse, so its first pointer is next.
+        // A stack; a handle is marked when it is popped. The pointers of an
+        // object are pushed in reverse, so its first pointer is next.
         uint64_t top = 0, visited = 0;
-        m_work[top++] = (uint32_t)hid;
-        while (top > 0 && members < m_n && visited < m_limit) {
+        m_work[top++] = (uint32_t)start;
+        while (top > 0 && taken < max && visited < m_limit) {
           uint64_t h = m_work[--top];
           if (!see(h)) continue;
           visited++;
-          visit(h);
+          taken += take(h);
           uint64_t base = top;
-          for_each_pointer(h, [&](uint64_t o) {
+          for_each_pointer(table, h, [&](uint64_t o) {
             if (top < m_capacity) m_work[top++] = (uint32_t)o;
           });
           for (uint64_t i = base, j = top; i + 1 < j; i++, j--) {
@@ -303,27 +303,6 @@ namespace alaska::kbe {
     }
 
    private:
-    template <typename T>
-    static T *map(uint64_t n) {
-      void *p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-      if (p == MAP_FAILED) {
-        perror("alaska kbe: reach mmap");
-        abort();
-      }
-      return (T *)p;
-    }
-
-    // Call fn(hid) for each live handle in the object of `h`, in word order.
-    template <typename Fn>
-    void for_each_pointer(uint64_t h, Fn fn) {
-      auto *m = alaska::Mapping::from_handle_id(h);
-      alaska::ObjectHeader::from(m)->walk([&](alaska::Mapping *om, alaska::ObjectHeader *) {
-        uint64_t o = om->handle_id();
-        if (o != 0 && o < CohortTable::max_hids && m_table.cohort_of(o) != CohortTable::none) fn(o);
-      });
-    }
-
     // Mark `hid` as seen in this walk. Returns false if it was seen. An entry
     // is (epoch << 32 | hid), so a new walk needs no clear.
     bool see(uint64_t hid) {
@@ -338,11 +317,281 @@ namespace alaska::kbe {
       }
     }
 
-    uint64_t m_n, m_limit, m_capacity, m_slots;
+    uint64_t m_limit, m_capacity, m_slots;
     uint32_t *m_work;
     uint64_t *m_seen;
     uint32_t m_epoch = 0;
+  };
+
+
+  // A strategy whose cohorts are made at run time, with IDs from dynamic_base up.
+  class DynamicStrategy : public TableStrategy {
+   protected:
+    uint32_t new_cohort(const char *name) {
+      if (m_next >= CohortTable::max_cohorts) cohort_overflow(name, m_next);
+      return (uint32_t)m_next++;
+    }
     uint64_t m_next = dynamic_base;
+  };
+
+
+  // bfs:N, dfs:N, bfs-all:N and dfs-all:N - cohorts from pointer reachability.
+  // Each new handle starts alone. A fault makes a new cohort: the faulting
+  // handle and the handles reachable from it through pointers in objects
+  // (ReachWalker), up to N members. bfs visits objects breadth first; dfs
+  // visits them depth first. No pointer has more weight than another: which
+  // pointers matter depends on the application. In bfs and dfs, only handles
+  // that are not resident join, as they come back with this fault; the walk
+  // goes through resident objects to reach the ones behind them. In the -all
+  // forms, each reachable handle joins, resident or not, so a cohort does not
+  // depend on what was evicted at the time of the fault. The walk visits up to
+  // 4N objects. The members leave their old cohorts, so cohorts are made again
+  // at each fault, and old ones shrink and go away.
+  template <bool DFS, bool ALL>
+  class ReachStrategy final : public DynamicStrategy {
+   public:
+    explicit ReachStrategy(uint64_t n)
+        : m_walker(4 * n) {
+      m_n = n;
+      snprintf(m_name, sizeof(m_name), "%s%s:%lu", DFS ? "dfs" : "bfs", ALL ? "-all" : "", n);
+    }
+    const char *name(void) const { return m_name; }
+    uint32_t on_alloc(uint64_t hid, void *, size_t) {
+      uint64_t cid = hid + 1;
+      if (cid >= dynamic_base) cohort_overflow(m_name, cid);
+      m_table.insert(hid, (uint32_t)cid);
+      return (uint32_t)cid;
+    }
+
+    template <typename G>
+    void on_fault(uint64_t hid, G &cohorts) {
+      uint32_t cid = new_cohort(m_name);
+      cohorts.open(cid);
+      m_walker.walk<DFS>(m_table, hid, m_n, [&](uint64_t h) {
+        if (!ALL && h != hid && cohorts.is_resident(m_table.cohort_of(h))) return false;
+        cohorts.move(h, cid);
+        return true;
+      });
+    }
+
+   private:
+    ReachWalker m_walker;
+    uint64_t m_n;
+    char m_name[32];
+  };
+
+
+  // gen:N:A - generational cohorts. A new handle joins a nursery cohort of N
+  // consecutive allocations (as epoch:N). An object is mature when it is at
+  // least A allocations old. A fault on a mature object makes a new cohort
+  // from reachability (as bfs:N), but only mature objects that are not
+  // resident join; young objects stay in their nursery cohort. A fault on a
+  // young object brings its nursery cohort back as it is. The idea: most
+  // objects die young, so only the survivors deserve careful cohorts.
+  class GenStrategy final : public DynamicStrategy {
+   public:
+    GenStrategy(uint64_t n, uint64_t age)
+        : m_walker(4 * n) {
+      m_n = n;
+      m_age = age;
+      m_born = map_array<uint64_t>(CohortTable::max_hids);
+      snprintf(m_name, sizeof(m_name), "gen:%lu:%lu", n, age);
+    }
+    ~GenStrategy() { munmap(m_born, CohortTable::max_hids * sizeof(uint64_t)); }
+    GenStrategy(const GenStrategy &) = delete;
+    GenStrategy &operator=(const GenStrategy &) = delete;
+
+    const char *name(void) const { return m_name; }
+    uint32_t on_alloc(uint64_t hid, void *, size_t) {
+      uint64_t cid = m_count / m_n + 1;
+      if (cid >= dynamic_base) cohort_overflow(m_name, cid);
+      m_born[hid] = m_count++;
+      m_table.insert(hid, (uint32_t)cid);
+      return (uint32_t)cid;
+    }
+
+    template <typename G>
+    void on_fault(uint64_t hid, G &cohorts) {
+      if (!mature(hid)) return;
+      uint32_t cid = new_cohort(m_name);
+      cohorts.open(cid);
+      m_walker.walk<false>(m_table, hid, m_n, [&](uint64_t h) {
+        if (h != hid && (!mature(h) || cohorts.is_resident(m_table.cohort_of(h)))) return false;
+        cohorts.move(h, cid);
+        return true;
+      });
+    }
+
+   private:
+    bool mature(uint64_t hid) const { return m_count - m_born[hid] >= m_age; }
+
+    ReachWalker m_walker;
+    uint64_t m_n, m_age;
+    uint64_t m_count = 0;  // allocations so far
+    uint64_t *m_born;      // per HID: the allocation count at its allocation
+    char m_name[48];
+  };
+
+
+  // edge:N - cohorts from the pointers that the program follows. It learns
+  // from the order of faults and first touches (so it needs measure=1). If one
+  // of the last 4 handles touched holds a pointer to the handle touched now,
+  // the program followed that edge, and the new handle joins the cohort of
+  // the old one (up to N members). Each new handle starts alone; a handle in
+  // a learned cohort stays there.
+  class EdgeStrategy final : public DynamicStrategy {
+   public:
+    static constexpr int window = 4;
+
+    explicit EdgeStrategy(uint64_t n) {
+      m_n = n;
+      snprintf(m_name, sizeof(m_name), "edge:%lu", n);
+    }
+    const char *name(void) const { return m_name; }
+    uint32_t on_alloc(uint64_t hid, void *, size_t) {
+      uint64_t cid = hid + 1;
+      if (cid >= dynamic_base) cohort_overflow(m_name, cid);
+      m_table.insert(hid, (uint32_t)cid);
+      return (uint32_t)cid;
+    }
+
+    template <typename G>
+    void on_fault(uint64_t hid, G &cohorts) {
+      touched(hid, cohorts);
+    }
+    template <typename G>
+    void on_touch(uint64_t hid, G &cohorts) {
+      touched(hid, cohorts);
+    }
+
+   private:
+    template <typename G>
+    void touched(uint64_t hid, G &cohorts) {
+      if (m_table.cohort_of(hid) < dynamic_base) {
+        for (int i = 0; i < window; i++) {
+          uint64_t prev = m_recent[(m_head + window - 1 - i) % window];
+          if (prev == 0 || prev == hid || m_table.cohort_of(prev) == CohortTable::none) continue;
+          if (!points_to(prev, hid)) continue;
+          // The program followed prev -> hid.
+          uint32_t pc = m_table.cohort_of(prev);
+          if (!cohorts.is_resident(pc)) break;
+          if (pc < dynamic_base) {
+            pc = new_cohort(m_name);
+            cohorts.open(pc);
+            cohorts.move(prev, pc);
+          }
+          if (m_table.members(pc) < m_n) cohorts.move(hid, pc);
+          break;
+        }
+      }
+      m_recent[m_head] = hid;
+      m_head = (m_head + 1) % window;
+    }
+
+    bool points_to(uint64_t from, uint64_t to) const {
+      bool found = false;
+      ReachWalker::for_each_pointer(m_table, from, [&](uint64_t o) { found |= o == to; });
+      return found;
+    }
+
+    uint64_t m_n;
+    uint64_t m_recent[window] = {0, 0, 0, 0};
+    int m_head = 0;
+    char m_name[32];
+  };
+
+
+  // sizeclass:N - N consecutive allocations of one size class per cohort.
+  // The idea: objects of one size class are often of one type, and a program
+  // uses objects of one type together.
+  class SizeClassStrategy final : public TableStrategy {
+   public:
+    explicit SizeClassStrategy(uint64_t n) {
+      m_n = n;
+      snprintf(m_name, sizeof(m_name), "sizeclass:%lu", n);
+    }
+    const char *name(void) const { return m_name; }
+    uint32_t on_alloc(uint64_t hid, void *, size_t size) {
+      uint64_t cls = alaska::size_to_class(size);
+      if (cls >= alaska::num_size_classes) cls = alaska::num_size_classes - 1;
+      if (m_cid[cls] == CohortTable::none || m_count[cls] >= m_n) {
+        if (m_next >= dynamic_base) cohort_overflow(m_name, m_next);
+        m_cid[cls] = (uint32_t)m_next++;
+        m_count[cls] = 0;
+      }
+      m_count[cls]++;
+      m_table.insert(hid, m_cid[cls]);
+      return m_cid[cls];
+    }
+
+   private:
+    uint64_t m_n;
+    uint32_t m_cid[alaska::num_size_classes] = {};
+    uint64_t m_count[alaska::num_size_classes] = {};
+    uint64_t m_next = 1;
+    char m_name[32];
+  };
+
+
+  // The allocation site: a hash of the first `depth` return addresses outside
+  // the alaska runtime (Site.cpp). If the runtime is linked into the program,
+  // nothing is outside it, and each allocation has the same site.
+  uint64_t allocation_site(int depth);
+
+  // site:N - N consecutive allocations from one site per cohort. The site is
+  // the first 3 call stack frames outside the runtime, so a wrapper such as
+  // Redis's zmalloc does not hide the caller. The idea: where an object is
+  // made predicts what it is used with. Slow: one stack walk per allocation.
+  class SiteStrategy final : public TableStrategy {
+   public:
+    static constexpr int depth = 3;
+    static constexpr uint64_t slots = 1UL << 16;
+
+    explicit SiteStrategy(uint64_t n) {
+      m_n = n;
+      m_sites = map_array<Site>(slots);
+      allocation_site(depth);  // load the unwinder now, not in the first allocation
+      snprintf(m_name, sizeof(m_name), "site:%lu", n);
+    }
+    ~SiteStrategy() { munmap(m_sites, slots * sizeof(Site)); }
+    SiteStrategy(const SiteStrategy &) = delete;
+    SiteStrategy &operator=(const SiteStrategy &) = delete;
+
+    const char *name(void) const { return m_name; }
+    uint32_t on_alloc(uint64_t hid, void *, size_t) {
+      uint64_t key = allocation_site(depth) | 1;  // 0 marks a free slot
+      Site *site = nullptr;
+      for (uint64_t i = key * 0x9e3779b97f4a7c15UL >> 40, probes = 0; probes < slots; i++, probes++) {
+        Site &s = m_sites[i & (slots - 1)];
+        if (s.key == key || s.key == 0) {
+          s.key = key;
+          site = &s;
+          break;
+        }
+      }
+      if (site == nullptr) {
+        fprintf(stderr, "alaska kbe: %s has more than %lu allocation sites\n", m_name, slots);
+        abort();
+      }
+      if (site->cid == CohortTable::none || site->count >= m_n) {
+        if (m_next >= dynamic_base) cohort_overflow(m_name, m_next);
+        site->cid = (uint32_t)m_next++;
+        site->count = 0;
+      }
+      site->count++;
+      m_table.insert(hid, site->cid);
+      return site->cid;
+    }
+
+   private:
+    struct Site {
+      uint64_t key;
+      uint32_t cid;
+      uint32_t count;
+    };
+    uint64_t m_n;
+    Site *m_sites;
+    uint64_t m_next = 1;
     char m_name[32];
   };
 

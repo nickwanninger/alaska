@@ -250,6 +250,8 @@ namespace alaska::kbe {
       if (m->try_update_bits(0, HTE_MASK_TRACED)) {
         m_stats.used_handles++;
         m_stats.used_bytes += object_size(hid);
+        m_trigger = hid;
+        m_strategy.on_touch(hid, *this);
       }
       return true;
     }
@@ -367,17 +369,31 @@ namespace alaska::kbe {
     Config config;
     if (!config.parse(spec, err, errlen)) return nullptr;
 
-    // The strategy spec is "name:N".
+    // The strategy spec is "name:N" or "name:N:M".
     const char *s = config.strategy;
     const char *colon = strchr(s, ':');
-    uint64_t n = 0;
-    if (!colon || !parse_u64(colon + 1, strlen(colon + 1), &n) || n == 0) {
-      snprintf(err, errlen, "strategy '%s' needs a number > 0: name:N", s);
+    uint64_t n = 0, m = 0;
+    bool has_m = false;
+    if (colon) {
+      const char *second = strchr(colon + 1, ':');
+      size_t nlen = second ? (size_t)(second - colon - 1) : strlen(colon + 1);
+      if (!parse_u64(colon + 1, nlen, &n)) n = 0;
+      if (second) {
+        has_m = true;
+        if (!parse_u64(second + 1, strlen(second + 1), &m) || m == 0) n = 0;
+      }
+    }
+    if (!colon || n == 0) {
+      snprintf(err, errlen, "strategy '%s' needs numbers > 0: name:N or name:N:M", s);
       return nullptr;
     }
     size_t len = colon - s;
     auto is = [&](const char *name) { return strlen(name) == len && !strncmp(s, name, len); };
     bool pow2 = (n & (n - 1)) == 0;
+    if (has_m && !is("gen")) {
+      snprintf(err, errlen, "strategy '%s' takes one number", s);
+      return nullptr;
+    }
 
     if (is("hid")) {
       if (!pow2 || n > alaska::HandleTable::slab_capacity) {
@@ -400,7 +416,18 @@ namespace alaska::kbe {
     if (is("dfs")) return new ServiceImpl<ReachStrategy<true, false>>(config, n);
     if (is("bfs-all")) return new ServiceImpl<ReachStrategy<false, true>>(config, n);
     if (is("dfs-all")) return new ServiceImpl<ReachStrategy<true, true>>(config, n);
-    snprintf(err, errlen, "unknown strategy '%.*s' (hid, page, epoch, cofault, bfs, dfs, bfs-all, dfs-all)",
+    if (is("gen")) return new ServiceImpl<GenStrategy>(config, n, has_m ? m : 65536);
+    if (is("sizeclass")) return new ServiceImpl<SizeClassStrategy>(config, n);
+    if (is("site")) return new ServiceImpl<SiteStrategy>(config, n);
+    if (is("edge")) {
+      if (!config.measure) {
+        snprintf(err, errlen, "edge:%lu learns from first touches: it needs measure=1", n);
+        return nullptr;
+      }
+      return new ServiceImpl<EdgeStrategy>(config, n);
+    }
+    snprintf(err, errlen, "unknown strategy '%.*s' (hid, page, epoch, cofault, bfs, dfs, bfs-all, dfs-all, gen, "
+             "sizeclass, site, edge)",
              (int)len, s);
     return nullptr;
   }
