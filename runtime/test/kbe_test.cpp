@@ -56,6 +56,10 @@ TEST(KbeStrategy, Make) {
   EXPECT_TRUE(strategy_ok("page:4096"));
   EXPECT_TRUE(strategy_ok("epoch:8"));
   EXPECT_TRUE(strategy_ok("cofault:16"));
+  EXPECT_TRUE(strategy_ok("bfs:64"));
+  EXPECT_TRUE(strategy_ok("dfs:64"));
+  EXPECT_TRUE(strategy_ok("bfs-all:64"));
+  EXPECT_TRUE(strategy_ok("dfs-all:64"));
   EXPECT_FALSE(strategy_ok("hid"));
   EXPECT_FALSE(strategy_ok("hid:0"));
   EXPECT_FALSE(strategy_ok("hid:x"));
@@ -378,6 +382,137 @@ TEST_F(KbeTest, MeasurePrefetchUseAndWaste) {
   uint64_t probation = 0;
   for (void *h : live) probation += mapping(h)->access_traced();
   EXPECT_EQ(s.prefetch_handles, s.used_handles + s.unused_handles + probation);
+  expect_consistent();
+}
+
+
+// A linked list of objects that hold the handle of the next object.
+struct Node {
+  void *next;
+  long value;
+};
+
+// Make a list of the live handles: each node holds the handle of the next.
+static void link_list(std::vector<void *> &live) {
+  for (size_t i = 0; i < live.size(); i++) {
+    auto *node = (Node *)alaska::Mapping::translate(live[i]);
+    node->next = i + 1 < live.size() ? live[i + 1] : nullptr;
+    node->value = (long)i;
+  }
+}
+
+TEST_F(KbeTest, ReachMakesCohortsFromPointers) {
+  // Each 16-byte node starts alone; 64 resident singletons fit the budget.
+  start("strategy=bfs:8,budget_kb=1,measure=1");
+  for (int i = 0; i < 256; i++) alloc();
+  link_list(live);
+  // The allocations evicted the first nodes.
+  for (int i = 0; i < 32; i++) ASSERT_TRUE(mapping(live[i])->fault_pending());
+
+  // A fault on node 4 makes a cohort of nodes 4 to 11 (the next pointers).
+  fault(live[4]);
+  uint32_t c4 = rt->kbe->cohort_of(mapping(live[4]));
+  for (int i = 4; i < 12; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), c4) << "node " << i;
+  EXPECT_TRUE(mapping(live[12])->fault_pending());
+
+  // A fault on node 0: nodes 0 to 3 join. Nodes 4 to 11 are resident, so they
+  // stay in their cohort, but the walk goes through them to nodes 12 to 15.
+  fault(live[0]);
+  uint32_t c = rt->kbe->cohort_of(mapping(live[0]));
+  EXPECT_NE(c, c4);
+  for (int i : {0, 1, 2, 3, 12, 13, 14, 15}) {
+    EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), c) << "node " << i;
+    EXPECT_FALSE(mapping(live[i])->fault_pending()) << "node " << i;
+  }
+  for (int i = 4; i < 12; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), c4) << "node " << i;
+  EXPECT_TRUE(mapping(live[16])->fault_pending());
+  // The faulting node is clean; the other 7 members are prefetched.
+  EXPECT_FALSE(mapping(live[0])->access_traced());
+  for (int i : {1, 2, 3, 12, 13, 14, 15}) EXPECT_TRUE(mapping(live[i])->access_traced()) << "node " << i;
+  auto s = rt->kbe->stats();
+  EXPECT_EQ(s.faults, 2u);
+  EXPECT_EQ(s.moves, 16u);
+  EXPECT_EQ(s.prefetch_handles, 14u);
+  expect_consistent();
+
+  // The data did not change.
+  for (size_t i = 0; i < live.size(); i++)
+    EXPECT_EQ(((Node *)alaska::Mapping::translate(live[i]))->value, (long)i);
+}
+
+
+// A binary tree in heap order: node i has children 2i+1 and 2i+2.
+struct Tree {
+  void *left, *right;
+};
+
+// Fault on the root of a tree of 7 nodes with 3 members per cohort.
+static std::vector<int> reach_tree_cohort(KbeTest &t, const char *spec) {
+  t.start(spec);
+  for (int i = 0; i < 7; i++) t.alloc();
+  for (int i = 0; i < 7; i++) {
+    auto *node = (Tree *)alaska::Mapping::translate(t.live[i]);
+    node->left = 2 * i + 1 < 7 ? t.live[2 * i + 1] : nullptr;
+    node->right = 2 * i + 2 < 7 ? t.live[2 * i + 2] : nullptr;
+  }
+  // Evict the tree: allocate 64 more objects (the budget holds 64).
+  for (int i = 0; i < 64; i++) t.alloc();
+  for (int i = 0; i < 7; i++) EXPECT_TRUE(KbeTest::mapping(t.live[i])->fault_pending());
+  t.fault(t.live[0]);
+  std::vector<int> in;
+  uint32_t c = t.rt->kbe->cohort_of(KbeTest::mapping(t.live[0]));
+  for (int i = 0; i < 7; i++)
+    if (t.rt->kbe->cohort_of(KbeTest::mapping(t.live[i])) == c) in.push_back(i);
+  return in;
+}
+
+TEST_F(KbeTest, BfsTakesTheNearestObjects) {
+  EXPECT_EQ(reach_tree_cohort(*this, "strategy=bfs:3,budget_kb=1"), (std::vector<int>{0, 1, 2}));
+}
+
+TEST_F(KbeTest, DfsFollowsTheFirstPointer) {
+  EXPECT_EQ(reach_tree_cohort(*this, "strategy=dfs:3,budget_kb=1"), (std::vector<int>{0, 1, 3}));
+}
+
+TEST_F(KbeTest, ReachAllTakesResidentObjects) {
+  start("strategy=bfs-all:8,budget_kb=1,measure=1");
+  for (int i = 0; i < 256; i++) alloc();
+  link_list(live);
+  for (int i = 0; i < 32; i++) ASSERT_TRUE(mapping(live[i])->fault_pending());
+
+  // A fault on node 4 makes a cohort of nodes 4 to 11: 7 prefetches.
+  fault(live[4]);
+  uint32_t c4 = rt->kbe->cohort_of(mapping(live[4]));
+  EXPECT_EQ(rt->kbe->stats().prefetch_handles, 7u);
+
+  // A fault on node 0 takes nodes 0 to 7, also the resident nodes 4 to 7.
+  fault(live[0]);
+  uint32_t c = rt->kbe->cohort_of(mapping(live[0]));
+  for (int i = 0; i < 8; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), c) << "node " << i;
+  for (int i = 8; i < 12; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), c4) << "node " << i;
+  // Only nodes 1 to 3 were invalid, so only they are new prefetches. Nodes 4
+  // to 7 stay valid: node 4 (the first trigger) is clean, nodes 5 to 7 are
+  // still on probation from the first fault.
+  auto s = rt->kbe->stats();
+  EXPECT_EQ(s.prefetch_handles, 10u);
+  EXPECT_EQ(s.fault_handles, 8u + 4u);
+  EXPECT_EQ(s.unused_handles, 0u);
+  EXPECT_FALSE(mapping(live[4])->access_traced());
+  for (int i = 5; i < 8; i++) EXPECT_TRUE(mapping(live[i])->access_traced()) << "node " << i;
+  EXPECT_LE(rt->kbe->resident_bytes(), 1024u);
+  expect_consistent();
+}
+
+
+TEST_F(KbeTest, DfsList) {
+  // On a list, depth first and breadth first are the same.
+  start("strategy=dfs:8,budget_kb=1");
+  for (int i = 0; i < 256; i++) alloc();
+  link_list(live);
+  fault(live[0]);
+  uint32_t c = rt->kbe->cohort_of(mapping(live[0]));
+  for (int i = 0; i < 8; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), c) << "node " << i;
+  EXPECT_NE(rt->kbe->cohort_of(mapping(live[8])), c);
   expect_consistent();
 }
 

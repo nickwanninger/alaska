@@ -126,7 +126,8 @@ namespace alaska::kbe {
       if (m_resident[cid]) {
         add_bytes(cid, size);
       } else {
-        uint64_t handles = make_resident(cid, hid);
+        m_trigger = hid;
+        uint64_t handles = make_resident(cid);
         m_stats.alloc_fills++;
         m_stats.alloc_fill_handles += handles;
       }
@@ -158,13 +159,15 @@ namespace alaska::kbe {
         m_stats.spurious_faults++;
         return;
       }
-      m_stats.fault_handles += make_resident(cid, hid);
-      m_stats.fault_bytes += m_cohort_bytes[cid];
+      // The strategy can regroup first, so the cohort that comes back is its
+      // new cohort. The fault counts each handle that it made valid.
+      m_trigger = hid;
+      uint64_t handles = m_valid_handles, bytes = m_valid_bytes;
       m_strategy.on_fault(hid, *this);
-      // The faulting handle must end valid: if the strategy moved it to a
-      // cohort that is not resident (a new one), make that cohort resident.
       cid = m_strategy.cohort_of(hid);
-      if (!m_resident[cid]) make_resident(cid, hid);
+      if (!m_resident[cid]) make_resident(cid);
+      m_stats.fault_handles += m_valid_handles - handles;
+      m_stats.fault_bytes += m_valid_bytes - bytes;
       fit_budget(cid);
     }
 
@@ -199,15 +202,32 @@ namespace alaska::kbe {
     bool is_resident(uint32_t cid) const { return m_resident[cid] != 0; }
 
     // Move `hid` to cohort `cid`. The HTE of `hid` gets the residency of `cid`.
+    // A valid handle that moves to a resident cohort keeps its HTE (and its
+    // probation); an invalid one becomes valid, as a prefetch unless it is the
+    // trigger.
     void move(uint64_t hid, uint32_t cid) {
       uint32_t old = m_strategy.cohort_of(hid);
       if (old == cid) return;
       uint64_t size = object_size(hid);
       if (old != CohortTable::none && m_resident[old]) sub_bytes(old, size);
       m_strategy.reassign(hid, cid);
-      if (m_resident[cid]) add_bytes(cid, size);
-      alaska::Mapping::from_handle_id(hid)->try_set_invalid(!m_resident[cid]);
       m_stats.moves++;
+      if (m_resident[cid]) {
+        add_bytes(cid, size);
+        validate(hid, size);
+        return;
+      }
+      uint64_t prev;
+      if (alaska::Mapping::from_handle_id(hid)->try_update_bits(HTE_MASK_PENDING, HTE_MASK_TRACED, &prev) &&
+          (prev & HTE_MASK_TRACED)) {
+        m_stats.unused_handles++;
+        m_stats.unused_bytes += size;
+      }
+    }
+
+    // Make the new, empty cohort `cid` resident, so moves into it keep handles valid.
+    void open(uint32_t cid) {
+      if (!m_resident[cid]) make_resident(cid);
     }
 
    private:
@@ -254,29 +274,34 @@ namespace alaska::kbe {
       m_resident_bytes -= size;
     }
 
-    // Make `cid` resident (it is not) for the handle `trigger` (a fault or an
-    // allocation). Returns the handles that became valid. With measure=1, the
-    // other members go on probation (the traced bit).
-    uint64_t make_resident(uint32_t cid, uint64_t trigger) {
+    // Make `hid` valid if it is invalid. With measure=1, a handle other than
+    // m_trigger (the fault or allocation in progress) goes on probation (the
+    // traced bit): a prefetch. Returns true if the handle became valid.
+    bool validate(uint64_t hid, uint64_t size) {
+      auto *m = alaska::Mapping::from_handle_id(hid);
+      if (!HTE_IS_PENDING(m->get_raw_value())) return false;
+      bool probation = m_config.measure && hid != m_trigger;
+      uint64_t old;
+      if (!m->try_update_bits(probation ? HTE_MASK_TRACED : 0,
+                              HTE_MASK_PENDING | (probation ? 0 : HTE_MASK_TRACED), &old) ||
+          !(old & HTE_MASK_PENDING))
+        return false;
+      m_valid_handles++;
+      m_valid_bytes += size;
+      if (probation) {
+        m_stats.prefetch_handles++;
+        m_stats.prefetch_bytes += size;
+      }
+      return true;
+    }
+
+    // Make `cid` resident (it is not). Returns the handles that became valid.
+    uint64_t make_resident(uint32_t cid) {
       uint64_t handles = 0, bytes = 0;
       m_strategy.for_each_handle_in_cohort(cid, [&](uint64_t hid) {
-        auto *m = alaska::Mapping::from_handle_id(hid);
         uint64_t size = object_size(hid);
         bytes += size;
-        uint64_t old;
-        if (!m_config.measure || hid == trigger) {
-          if (m->try_update_bits(0, HTE_MASK_PENDING | (m_config.measure ? HTE_MASK_TRACED : 0), &old) &&
-              (old & HTE_MASK_PENDING))
-            handles++;
-          return;
-        }
-        if (m->try_update_bits(HTE_MASK_TRACED, HTE_MASK_PENDING, &old)) {
-          if (old & HTE_MASK_PENDING) handles++;
-          if (!(old & HTE_MASK_TRACED)) {
-            m_stats.prefetch_handles++;
-            m_stats.prefetch_bytes += size;
-          }
-        }
+        handles += validate(hid, size);
       });
       m_resident[cid] = 1;
       m_nresident++;
@@ -332,6 +357,8 @@ namespace alaska::kbe {
     uint64_t *m_cohort_bytes = nullptr;  // per resident cohort: object bytes
     uint64_t m_nresident = 0;
     uint64_t m_resident_bytes = 0;
+    uint64_t m_trigger = 0;  // the handle of the fault or allocation in progress
+    uint64_t m_valid_handles = 0, m_valid_bytes = 0;  // made valid, for the fault counts
     ck::ring<uint32_t> m_fifo;  // the resident cohorts, oldest first
   };
 
@@ -369,7 +396,12 @@ namespace alaska::kbe {
     }
     if (is("epoch")) return new ServiceImpl<EpochStrategy>(config, n);
     if (is("cofault")) return new ServiceImpl<CofaultStrategy>(config, n);
-    snprintf(err, errlen, "unknown strategy '%.*s' (hid, page, epoch, cofault)", (int)len, s);
+    if (is("bfs")) return new ServiceImpl<ReachStrategy<false, false>>(config, n);
+    if (is("dfs")) return new ServiceImpl<ReachStrategy<true, false>>(config, n);
+    if (is("bfs-all")) return new ServiceImpl<ReachStrategy<false, true>>(config, n);
+    if (is("dfs-all")) return new ServiceImpl<ReachStrategy<true, true>>(config, n);
+    snprintf(err, errlen, "unknown strategy '%.*s' (hid, page, epoch, cofault, bfs, dfs, bfs-all, dfs-all)",
+             (int)len, s);
     return nullptr;
   }
 
