@@ -60,11 +60,14 @@ done
 #   cofault:64 pass 1 faults each node and learns 64 clusters -> 4096 + 2 * 64
 #   bfs, dfs   array: no pointers, cohorts of one   -> 3 * 4096
 #              list: 64 reachable nodes per fault   -> 3 * 64
+#   edge:64    list: pass 1 faults each node and learns 64 cohorts -> 4096 + 2 * 64
+#   epoch:64   sizes and sites (budget_kb=100): each cohort mixes even and odd
+#              nodes, so each pass faults it in both halves -> 3 * 2 * 64
 # Each pass makes all 4096 nodes valid again: 12288 fault_handles. With
 # measure=1 the fault counts are the same, and the walk uses each prefetched
 # node before its cohort is evicted: prefetch = used = 3 * (4096 - cohorts).
-# The tree rows (depth first walk, heap order allocation) are recorded values
-# (alaska ncw-feat-kbe-emu, 2026-11-30), only to catch changes.
+# The rows marked "recorded" (tree, graph, and the sizeclass and site rows) are
+# values from alaska ncw-feat-kbe-emu on 2026-11-30, only to catch changes.
 "$prefix/bin/alaska" -O3 "$dir/kbe_service.c" -o "$out/service" > "$out/service.build.log" 2>&1 || exit 1
 clang -O3 "$dir/kbe_service.c" -o "$out/service.base" || exit 1
 echo
@@ -102,10 +105,24 @@ list strategy=bfs:64,budget_kb=95,measure=1 192 12288 12096 12096 0
 list strategy=dfs:64,budget_kb=95,measure=1 192 12288 12096 12096 0
 list strategy=bfs-all:64,budget_kb=95,measure=1 192 12288 12096 12096 0
 list strategy=dfs-all:64,budget_kb=95,measure=1 192 12288 12096 12096 0
-tree strategy=epoch:64,budget_kb=95,measure=1 32 2048 2016 2015 0
-tree strategy=bfs:64,budget_kb=95,measure=1 66 2047 1981 1981 0
-tree strategy=dfs:64,budget_kb=95,measure=1 43 2047 2004 2004 0
-tree strategy=bfs-all:64,budget_kb=95,measure=1 116 3120 3004 2989 15
-tree strategy=dfs-all:64,budget_kb=95,measure=1 78 3067 2989 2989 0
+list strategy=edge:64,budget_kb=95,measure=1 4224 12288 8064 8064 0
+sizes strategy=epoch:64,budget_kb=100,measure=1 384 24576
+sites strategy=epoch:64,budget_kb=100,measure=1 384 24576
+sizes strategy=sizeclass:64,budget_kb=100,measure=1 180 11520 11340 11340 0
+sites strategy=site:64,budget_kb=100,measure=1 106 6657 6551 6551 0
+tree strategy=hid:1,budget_kb=95,measure=1 6143 6143
+tree strategy=epoch:64,budget_kb=95,measure=1 98 6272
+tree strategy=bfs:64,budget_kb=95,measure=1 2212 6143
+tree strategy=dfs:64,budget_kb=95,measure=1 2135 6143
+tree strategy=bfs-all:64,budget_kb=95,measure=1 348 11312
+tree strategy=dfs-all:64,budget_kb=95,measure=1 250 11259
+tree strategy=gen:64:2048,budget_kb=95,measure=1 198 6143
+tree strategy=edge:64,budget_kb=95,measure=1 4352 6143
+graph strategy=hid:1,budget_kb=95,measure=1 2411 2411
+graph strategy=epoch:64,budget_kb=95,measure=1 2906 185984
+graph strategy=bfs:64,budget_kb=95,measure=1 282 2547
+graph strategy=dfs:64,budget_kb=95,measure=1 1248 2462
+graph strategy=gen:64:2048,budget_kb=95,measure=1 1192 41911
+graph strategy=edge:64,budget_kb=95,measure=1 2411 2411
 CASES
 exit $fail
