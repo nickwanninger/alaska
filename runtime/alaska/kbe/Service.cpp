@@ -100,20 +100,20 @@ namespace alaska::kbe {
   template <typename S>
   class ServiceImpl final : public Service {
    public:
-    // The strategy is made in place from `args` (a GroupTable cannot move).
+    // The strategy is made in place from `args` (a CohortTable cannot move).
     template <typename... Args>
     explicit ServiceImpl(const Config &config, Args... args)
         : Service(config)
         , m_strategy(args...)
         , m_budget_bytes(config.budget_kb * 1024)
-        , m_fifo(GroupTable::max_groups) {
-      m_resident = map<uint8_t>(GroupTable::max_groups);
-      m_group_bytes = map<uint64_t>(GroupTable::max_groups);
+        , m_fifo(CohortTable::max_cohorts) {
+      m_resident = map<uint8_t>(CohortTable::max_cohorts);
+      m_cohort_bytes = map<uint64_t>(CohortTable::max_cohorts);
     }
 
     ~ServiceImpl() override {
-      munmap(m_resident, GroupTable::max_groups * sizeof(uint8_t));
-      munmap(m_group_bytes, GroupTable::max_groups * sizeof(uint64_t));
+      munmap(m_resident, CohortTable::max_cohorts * sizeof(uint8_t));
+      munmap(m_cohort_bytes, CohortTable::max_cohorts * sizeof(uint64_t));
     }
 
     void on_alloc(alaska::Mapping *m) override {
@@ -122,22 +122,22 @@ namespace alaska::kbe {
       uint64_t size = alaska::ObjectHeader::from(object)->object_size();
 
       ck::scoped_lock l(m_lock);
-      uint32_t gid = m_strategy.on_alloc(hid, object, size);
-      if (m_resident[gid]) {
-        add_bytes(gid, size);
+      uint32_t cid = m_strategy.on_alloc(hid, object, size);
+      if (m_resident[cid]) {
+        add_bytes(cid, size);
       } else {
-        uint64_t handles = make_resident(gid, hid);
+        uint64_t handles = make_resident(cid, hid);
         m_stats.alloc_fills++;
         m_stats.alloc_fill_handles += handles;
       }
-      fit_budget(gid);
+      fit_budget(cid);
     }
 
     void on_free(alaska::Mapping *m) override {
       uint64_t hid = m->handle_id();
       ck::scoped_lock l(m_lock);
-      uint32_t gid = m_strategy.group_of(hid);
-      if (gid != GroupTable::none && m_resident[gid]) sub_bytes(gid, object_size(hid));
+      uint32_t cid = m_strategy.cohort_of(hid);
+      if (cid != CohortTable::none && m_resident[cid]) sub_bytes(cid, object_size(hid));
       if (m_config.measure && HTE_IS_TRACED(m->get_raw_value())) {
         // Freed while on probation: prefetched, but never used.
         m_stats.unused_handles++;
@@ -151,21 +151,21 @@ namespace alaska::kbe {
       ck::scoped_lock l(m_lock);
       if (m_config.measure && first_use(m, hid)) return;
       m_stats.faults++;
-      uint32_t gid = m_strategy.group_of(hid);
-      if (gid == GroupTable::none || m_resident[gid]) {
+      uint32_t cid = m_strategy.cohort_of(hid);
+      if (cid == CohortTable::none || m_resident[cid]) {
         // Not from an eviction (for example ALASKA_CTL_MARK_FOR_FAULT): let the access go on.
         m->try_set_invalid(false);
         m_stats.spurious_faults++;
         return;
       }
-      m_stats.fault_handles += make_resident(gid, hid);
-      m_stats.fault_bytes += m_group_bytes[gid];
+      m_stats.fault_handles += make_resident(cid, hid);
+      m_stats.fault_bytes += m_cohort_bytes[cid];
       m_strategy.on_fault(hid, *this);
       // The faulting handle must end valid: if the strategy moved it to a
-      // group that is not resident (a new one), make that group resident.
-      gid = m_strategy.group_of(hid);
-      if (!m_resident[gid]) make_resident(gid, hid);
-      fit_budget(gid);
+      // cohort that is not resident (a new one), make that cohort resident.
+      cid = m_strategy.cohort_of(hid);
+      if (!m_resident[cid]) make_resident(cid, hid);
+      fit_budget(cid);
     }
 
     Stats stats(void) override {
@@ -173,7 +173,7 @@ namespace alaska::kbe {
       return m_stats;
     }
 
-    uint64_t resident_groups(void) override {
+    uint64_t resident_cohorts(void) override {
       ck::scoped_lock l(m_lock);
       return m_nresident;
     }
@@ -183,30 +183,30 @@ namespace alaska::kbe {
       return m_resident_bytes;
     }
 
-    uint32_t group_of(alaska::Mapping *m) override {
+    uint32_t cohort_of(alaska::Mapping *m) override {
       ck::scoped_lock l(m_lock);
-      return m_strategy.group_of(m->handle_id());
+      return m_strategy.cohort_of(m->handle_id());
     }
 
     bool is_resident(alaska::Mapping *m) override {
       ck::scoped_lock l(m_lock);
-      return m_resident[m_strategy.group_of(m->handle_id())] != 0;
+      return m_resident[m_strategy.cohort_of(m->handle_id())] != 0;
     }
 
     const char *strategy_name(void) const override { return m_strategy.name(); }
 
     // For the strategy (the lock is held).
-    bool is_resident(uint32_t gid) const { return m_resident[gid] != 0; }
+    bool is_resident(uint32_t cid) const { return m_resident[cid] != 0; }
 
-    // Move `hid` to group `gid`. The HTE of `hid` gets the residency of `gid`.
-    void move(uint64_t hid, uint32_t gid) {
-      uint32_t old = m_strategy.group_of(hid);
-      if (old == gid) return;
+    // Move `hid` to cohort `cid`. The HTE of `hid` gets the residency of `cid`.
+    void move(uint64_t hid, uint32_t cid) {
+      uint32_t old = m_strategy.cohort_of(hid);
+      if (old == cid) return;
       uint64_t size = object_size(hid);
-      if (old != GroupTable::none && m_resident[old]) sub_bytes(old, size);
-      m_strategy.reassign(hid, gid);
-      if (m_resident[gid]) add_bytes(gid, size);
-      alaska::Mapping::from_handle_id(hid)->try_set_invalid(!m_resident[gid]);
+      if (old != CohortTable::none && m_resident[old]) sub_bytes(old, size);
+      m_strategy.reassign(hid, cid);
+      if (m_resident[cid]) add_bytes(cid, size);
+      alaska::Mapping::from_handle_id(hid)->try_set_invalid(!m_resident[cid]);
       m_stats.moves++;
     }
 
@@ -240,26 +240,26 @@ namespace alaska::kbe {
         m_stats.resident_bytes_peak = m_resident_bytes;
     }
 
-    void add_bytes(uint32_t gid, uint64_t size) {
-      m_group_bytes[gid] += size;
+    void add_bytes(uint32_t cid, uint64_t size) {
+      m_cohort_bytes[cid] += size;
       m_resident_bytes += size;
       note_peak();
     }
 
-    void sub_bytes(uint32_t gid, uint64_t size) {
-      // Saturate: the bytes of a resident group come from a walk of its
+    void sub_bytes(uint32_t cid, uint64_t size) {
+      // Saturate: the bytes of a resident cohort come from a walk of its
       // members, and another thread can add a member before its on_alloc.
-      size = size < m_group_bytes[gid] ? size : m_group_bytes[gid];
-      m_group_bytes[gid] -= size;
+      size = size < m_cohort_bytes[cid] ? size : m_cohort_bytes[cid];
+      m_cohort_bytes[cid] -= size;
       m_resident_bytes -= size;
     }
 
-    // Make `gid` resident (it is not) for the handle `trigger` (a fault or an
+    // Make `cid` resident (it is not) for the handle `trigger` (a fault or an
     // allocation). Returns the handles that became valid. With measure=1, the
     // other members go on probation (the traced bit).
-    uint64_t make_resident(uint32_t gid, uint64_t trigger) {
+    uint64_t make_resident(uint32_t cid, uint64_t trigger) {
       uint64_t handles = 0, bytes = 0;
-      m_strategy.for_each_handle_in_group(gid, [&](uint64_t hid) {
+      m_strategy.for_each_handle_in_cohort(cid, [&](uint64_t hid) {
         auto *m = alaska::Mapping::from_handle_id(hid);
         uint64_t size = object_size(hid);
         bytes += size;
@@ -278,18 +278,18 @@ namespace alaska::kbe {
           }
         }
       });
-      m_resident[gid] = 1;
+      m_resident[cid] = 1;
       m_nresident++;
-      m_group_bytes[gid] = bytes;
+      m_cohort_bytes[cid] = bytes;
       m_resident_bytes += bytes;
-      m_fifo.push(gid);
+      m_fifo.push(cid);
       note_peak();
       return handles;
     }
 
-    void evict(uint32_t gid) {
+    void evict(uint32_t cid) {
       uint64_t handles = 0;
-      m_strategy.for_each_handle_in_group(gid, [&](uint64_t hid) {
+      m_strategy.for_each_handle_in_cohort(cid, [&](uint64_t hid) {
         uint64_t old;
         if (!alaska::Mapping::from_handle_id(hid)->try_update_bits(HTE_MASK_PENDING, HTE_MASK_TRACED, &old))
           return;
@@ -300,19 +300,19 @@ namespace alaska::kbe {
           m_stats.unused_bytes += object_size(hid);
         }
       });
-      m_resident[gid] = 0;
+      m_resident[cid] = 0;
       m_nresident--;
-      m_resident_bytes -= m_group_bytes[gid];
+      m_resident_bytes -= m_cohort_bytes[cid];
       m_stats.evictions++;
       m_stats.evicted_handles += handles;
-      m_stats.evicted_bytes += m_group_bytes[gid];
-      m_group_bytes[gid] = 0;
+      m_stats.evicted_bytes += m_cohort_bytes[cid];
+      m_cohort_bytes[cid] = 0;
     }
 
-    // Evict the oldest groups, but not `keep`, until the resident bytes fit the budget.
+    // Evict the oldest cohorts, but not `keep`, until the resident bytes fit the budget.
     void fit_budget(uint32_t keep) {
       if (m_budget_bytes == 0) return;
-      // Each resident group is in the FIFO once, so one pass looks at each at most once.
+      // Each resident cohort is in the FIFO once, so one pass looks at each at most once.
       size_t n = m_fifo.size();
       while (m_resident_bytes > m_budget_bytes && n-- > 0) {
         uint32_t victim = m_fifo.pop();
@@ -328,11 +328,11 @@ namespace alaska::kbe {
     uint64_t m_budget_bytes;
     ck::mutex m_lock;
     Stats m_stats;
-    uint8_t *m_resident = nullptr;     // per group: resident or not
-    uint64_t *m_group_bytes = nullptr;  // per resident group: object bytes
+    uint8_t *m_resident = nullptr;     // per cohort: resident or not
+    uint64_t *m_cohort_bytes = nullptr;  // per resident cohort: object bytes
     uint64_t m_nresident = 0;
     uint64_t m_resident_bytes = 0;
-    ck::ring<uint32_t> m_fifo;  // the resident groups, oldest first
+    ck::ring<uint32_t> m_fifo;  // the resident cohorts, oldest first
   };
 
 

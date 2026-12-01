@@ -18,21 +18,21 @@
 // Software emulation of handle faults (kernel bypass exceptions on Yukon).
 //
 // The service is a fake virtual memory system over handles. A strategy
-// (Strategy.hpp) decides which handles are in one group. A group is resident
-// or not. Each handle of a group that is not resident has the invalid bit (63)
-// in its HTE, so a translation of it faults. A fault makes the group of the
-// handle resident, and every handle in the group becomes valid again. The
-// budget is in object bytes: while the resident groups hold more bytes than
-// the budget, the oldest resident group is evicted (FIFO), and its handles
+// (Strategy.hpp) decides which handles are in one cohort. A cohort is resident
+// or not. Each handle of a cohort that is not resident has the invalid bit (63)
+// in its HTE, so a translation of it faults. A fault makes the cohort of the
+// handle resident, and every handle in the cohort becomes valid again. The
+// budget is in object bytes: while the resident cohorts hold more bytes than
+// the budget, the oldest resident cohort is evicted (FIFO), and its handles
 // become invalid. The budget is the same for each strategy, so their fault
 // counts compare.
 //
-// A new allocation makes its group resident, as a first touch of a page does.
+// A new allocation makes its cohort resident, as a first touch of a page does.
 // That is not a fault. Objects do not move, so the emulation only changes when
 // faults happen.
 //
-// With measure=1, the service also measures the use of each group it brings
-// back. The other members of the group (not the handle that faulted or was
+// With measure=1, the service also measures the use of each cohort it brings
+// back. The other members of the cohort (not the handle that faulted or was
 // allocated) are prefetched: they get the traced bit (60) instead of a clean
 // HTE. Software translation faults on bit 60 too, so the first use of a
 // prefetched handle comes to the service. It counts the handle as used, clears
@@ -49,7 +49,7 @@ namespace alaska::kbe {
   struct Config {
     // The strategy spec "name:N", for example "hid:64" (Strategy.hpp).
     char strategy[32] = "hid:64";
-    // Resident object bytes, in KiB. 0: no limit, so no group is ever evicted.
+    // Resident object bytes, in KiB. 0: no limit, so no cohort is ever evicted.
     uint64_t budget_kb = 0;
     // Measure the use of prefetched handles (see above).
     bool measure = false;
@@ -67,18 +67,18 @@ namespace alaska::kbe {
   struct Stats {
     uint64_t faults = 0;               // calls to on_fault
     uint64_t fault_handles = 0;        // handles made valid by faults
-    uint64_t fault_bytes = 0;          // object bytes of the groups that faults made resident
-    uint64_t spurious_faults = 0;      // faults on a group that was already resident
-    uint64_t moves = 0;                // handles that the strategy moved to another group
-    uint64_t alloc_fills = 0;          // groups made resident by an allocation
+    uint64_t fault_bytes = 0;          // object bytes of the cohorts that faults made resident
+    uint64_t spurious_faults = 0;      // faults on a cohort that was already resident
+    uint64_t moves = 0;                // handles that the strategy moved to another cohort
+    uint64_t alloc_fills = 0;          // cohorts made resident by an allocation
     uint64_t alloc_fill_handles = 0;   // handles made valid by alloc fills
-    uint64_t evictions = 0;            // groups evicted
+    uint64_t evictions = 0;            // cohorts evicted
     uint64_t evicted_handles = 0;      // handles made invalid by evictions
-    uint64_t evicted_bytes = 0;        // object bytes of the evicted groups
-    uint64_t resident_peak = 0;        // most resident groups at one time
+    uint64_t evicted_bytes = 0;        // object bytes of the evicted cohorts
+    uint64_t resident_peak = 0;        // most resident cohorts at one time
     uint64_t resident_bytes_peak = 0;  // most resident object bytes at one time
     // measure=1 only. At exit, prefetched = used + unused + still on probation.
-    uint64_t prefetch_handles = 0;  // members brought back with a group, not the trigger
+    uint64_t prefetch_handles = 0;  // members brought back with a cohort, not the trigger
     uint64_t prefetch_bytes = 0;
     uint64_t used_handles = 0;  // prefetched, then used before eviction or free
     uint64_t used_bytes = 0;
@@ -92,17 +92,17 @@ namespace alaska::kbe {
    public:
     virtual ~Service() = default;
 
-    // `m` holds a new object: put it in a group, and make the group resident.
+    // `m` holds a new object: put it in a cohort, and make the cohort resident.
     virtual void on_alloc(alaska::Mapping *m) = 0;
-    // `m` is about to be freed: it leaves its group.
+    // `m` is about to be freed: it leaves its cohort.
     virtual void on_free(alaska::Mapping *m) = 0;
-    // A translation of `m` faulted: make its group resident. `m` is valid at return.
+    // A translation of `m` faulted: make its cohort resident. `m` is valid at return.
     virtual void on_fault(alaska::Mapping *m) = 0;
 
     virtual Stats stats(void) = 0;
-    virtual uint64_t resident_groups(void) = 0;
+    virtual uint64_t resident_cohorts(void) = 0;
     virtual uint64_t resident_bytes(void) = 0;
-    virtual uint32_t group_of(alaska::Mapping *m) = 0;
+    virtual uint32_t cohort_of(alaska::Mapping *m) = 0;
     virtual bool is_resident(alaska::Mapping *m) = 0;
     virtual const char *strategy_name(void) const = 0;
 

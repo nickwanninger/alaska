@@ -49,17 +49,17 @@ done
 
 # kbe_service: 4096 objects of 16 bytes (64 KiB) with HIDs 1 to 4096, walked
 # 3 times in allocation order. budget_kb=64 holds all of them; budget_kb=63
-# does not, so FIFO eviction faults once per group per pass:
-#   hid:64     65 groups (HID 0 is not an object)  -> 3 * 65
-#   epoch:64   64 groups                           -> 3 * 64
-#   hid:1      4096 groups                         -> 3 * 4096
-#   hid:4096   2 groups, the first over the budget -> 3 * 2
+# does not, so FIFO eviction faults once per cohort per pass:
+#   hid:64     65 cohorts (HID 0 is not an object)  -> 3 * 65
+#   epoch:64   64 cohorts                           -> 3 * 64
+#   hid:1      4096 cohorts                         -> 3 * 4096
+#   hid:4096   2 cohorts, the first over the budget -> 3 * 2
 #   page:4096  25 pages of the heap (budget 32 KiB) -> 3 * 25
 #   cofault:64 pass 1 faults each handle and learns 64 clusters -> 4096 + 2 * 64
 # Each pass makes all 4096 handles valid again: 12288 fault_handles.
 # With measure=1 the fault counts are the same. A row can also give the
 # expected prefetch_handles, used_handles and unused_handles: the walk uses
-# each prefetched handle before its group is evicted, so for hid:64
+# each prefetched handle before its cohort is evicted, so for hid:64
 # prefetch = used = 3 * (4096 - 65) and unused = 0.
 "$prefix/bin/alaska" -O3 "$dir/kbe_service.c" -o "$out/service" > "$out/service.build.log" 2>&1 || exit 1
 echo

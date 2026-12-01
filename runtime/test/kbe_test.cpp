@@ -6,10 +6,10 @@
 #include <alaska/core/Runtime.hpp>
 #include <alaska/core/ThreadCache.hpp>
 #include <alaska/handles/ObjectHeader.hpp>
-#include <alaska/kbe/GroupTable.hpp>
+#include <alaska/kbe/CohortTable.hpp>
 #include <alaska/kbe/Service.hpp>
 
-using alaska::kbe::GroupTable;
+using alaska::kbe::CohortTable;
 
 static bool parse(const char *spec, alaska::kbe::Config &c) {
   char err[128];
@@ -46,7 +46,7 @@ TEST(KbeConfig, Reject) {
   EXPECT_FALSE(parse("budget_kb=", c));
   EXPECT_FALSE(parse("budget_kb", c));
   EXPECT_FALSE(parse("strategy=", c));
-  EXPECT_FALSE(parse("group=4", c));
+  EXPECT_FALSE(parse("cohort=4", c));
   EXPECT_FALSE(parse("measure=2", c));
   EXPECT_FALSE(parse("measure=", c));
 }
@@ -65,12 +65,12 @@ TEST(KbeStrategy, Make) {
 }
 
 
-TEST(KbeGroupTable, Membership) {
-  GroupTable t;
+TEST(KbeCohortTable, Membership) {
+  CohortTable t;
   t.insert(5, 1);
   t.insert(6, 1);
   t.insert(7, 2);
-  EXPECT_EQ(t.group_of(5), 1u);
+  EXPECT_EQ(t.cohort_of(5), 1u);
   EXPECT_EQ(t.members(1), 2u);
 
   std::vector<uint64_t> seen;
@@ -78,11 +78,11 @@ TEST(KbeGroupTable, Membership) {
   EXPECT_EQ(seen.size(), 2u);
 
   EXPECT_EQ(t.remove(5), 1u);
-  EXPECT_EQ(t.group_of(5), GroupTable::none);
+  EXPECT_EQ(t.cohort_of(5), CohortTable::none);
   EXPECT_EQ(t.members(1), 1u);
-  EXPECT_EQ(t.remove(5), GroupTable::none);
+  EXPECT_EQ(t.remove(5), CohortTable::none);
 
-  // Insert moves a member to another group.
+  // Insert moves a member to another cohort.
   t.insert(6, 2);
   EXPECT_EQ(t.members(1), 0u);
   EXPECT_EQ(t.members(2), 2u);
@@ -144,7 +144,7 @@ class KbeTest : public ::testing::Test {
 
   static alaska::Mapping *mapping(void *h) { return alaska::Mapping::from_handle(h); }
 
-  // Each live handle is invalid if and only if its group is not resident.
+  // Each live handle is invalid if and only if its cohort is not resident.
   void expect_consistent(void) {
     for (void *h : live) {
       EXPECT_EQ(mapping(h)->fault_pending(), !rt->kbe->is_resident(mapping(h)))
@@ -168,7 +168,7 @@ TEST_F(KbeTest, Created) {
 }
 
 
-TEST_F(KbeTest, AllocEvictsOldestGroup) {
+TEST_F(KbeTest, AllocEvictsOldestCohort) {
   start("strategy=hid:4,budget_kb=1");
   for (int i = 0; i < 256; i++) alloc();
 
@@ -182,58 +182,58 @@ TEST_F(KbeTest, AllocEvictsOldestGroup) {
   auto s = rt->kbe->stats();
   EXPECT_EQ(s.faults, 0u);
   EXPECT_GT(s.evictions, 0u);
-  EXPECT_EQ(s.alloc_fills, s.evictions + rt->kbe->resident_groups());
+  EXPECT_EQ(s.alloc_fills, s.evictions + rt->kbe->resident_cohorts());
   EXPECT_LE(s.resident_bytes_peak, 1024u + 16u);
 }
 
 
-TEST_F(KbeTest, FaultMakesGroupResident) {
+TEST_F(KbeTest, FaultMakesCohortResident) {
   start("strategy=hid:4,budget_kb=1");
   for (int i = 0; i < 256; i++) *(long *)alaska::Mapping::translate(alloc()) = i;
 
   void *h = live.front();
   ASSERT_TRUE(mapping(h)->fault_pending());
-  uint32_t g = rt->kbe->group_of(mapping(h));
-  size_t in_group = 0;
-  for (void *o : live) in_group += rt->kbe->group_of(mapping(o)) == g;
+  uint32_t g = rt->kbe->cohort_of(mapping(h));
+  size_t in_cohort = 0;
+  for (void *o : live) in_cohort += rt->kbe->cohort_of(mapping(o)) == g;
 
   // The fault returns the object (with the offset), and the data did not change.
   void *p = alaska::do_handle_fault_and_translate((uint64_t)h + 8);
   EXPECT_EQ(p, (void *)((uint64_t)alaska::Mapping::translate(h) + 8));
   EXPECT_TRUE(rt->kbe->is_resident(mapping(h)));
   for (void *o : live)
-    if (rt->kbe->group_of(mapping(o)) == g) EXPECT_FALSE(mapping(o)->fault_pending());
+    if (rt->kbe->cohort_of(mapping(o)) == g) EXPECT_FALSE(mapping(o)->fault_pending());
   expect_consistent();
   EXPECT_LE(rt->kbe->resident_bytes(), 1024u);
 
   auto s = rt->kbe->stats();
   EXPECT_EQ(s.faults, 1u);
-  EXPECT_EQ(s.fault_handles, in_group);
-  EXPECT_EQ(s.fault_bytes, in_group * 16);
+  EXPECT_EQ(s.fault_handles, in_cohort);
+  EXPECT_EQ(s.fault_bytes, in_cohort * 16);
   EXPECT_EQ(s.spurious_faults, 0u);
 
   for (int i = 0; i < 256; i++) EXPECT_EQ(*(long *)alaska::Mapping::translate(live[i]), i);
 }
 
 
-TEST_F(KbeTest, FreeLeavesGroupAndEvictionSkipsIt) {
+TEST_F(KbeTest, FreeLeavesCohortAndEvictionSkipsIt) {
   start("strategy=hid:4,budget_kb=1");
   for (int i = 0; i < 256; i++) alloc();
 
-  // Free a handle in the newest group, which is resident and has another member.
+  // Free a handle in the newest cohort, which is resident and has another member.
   void *member = live[live.size() - 2];
   void *freed = live[live.size() - 3];
   auto *fm = mapping(freed);
-  uint32_t g = rt->kbe->group_of(fm);
-  ASSERT_EQ(rt->kbe->group_of(mapping(member)), g);
+  uint32_t g = rt->kbe->cohort_of(fm);
+  ASSERT_EQ(rt->kbe->cohort_of(mapping(member)), g);
   ASSERT_TRUE(rt->kbe->is_resident(fm));
   uint64_t before = rt->kbe->resident_bytes();
   free_handle(freed);
   ASSERT_TRUE(fm->is_free());
-  // hid:N groups are implicit, so the free HID still maps to g; its bytes leave.
+  // hid:N cohorts are implicit, so the free HID still maps to g; its bytes leave.
   EXPECT_EQ(rt->kbe->resident_bytes(), before - 16);
 
-  // Fault in old groups until group g is evicted.
+  // Fault in old cohorts until cohort g is evicted.
   for (void *h : live) {
     if (!rt->kbe->is_resident(mapping(member))) break;
     if (mapping(h)->fault_pending()) fault(h);
@@ -253,8 +253,8 @@ TEST_F(KbeTest, FreeLeavesGroupAndEvictionSkipsIt) {
 TEST_F(KbeTest, NoBudgetNeverEvicts) {
   start("strategy=hid:4,budget_kb=0");
   for (int i = 0; i < 16; i++) alloc();
-  // HIDs 1 to 16 are in groups 1 to 5 (hid / 4 + 1).
-  EXPECT_EQ(rt->kbe->resident_groups(), 5u);
+  // HIDs 1 to 16 are in cohorts 1 to 5 (hid / 4 + 1).
+  EXPECT_EQ(rt->kbe->resident_cohorts(), 5u);
   EXPECT_EQ(rt->kbe->resident_bytes(), 16u * 16);
   auto s = rt->kbe->stats();
   EXPECT_EQ(s.resident_peak, 5u);
@@ -263,27 +263,27 @@ TEST_F(KbeTest, NoBudgetNeverEvicts) {
 }
 
 
-TEST_F(KbeTest, PageGroupsObjectsByAddress) {
+TEST_F(KbeTest, PageCohortsByAddress) {
   start("strategy=page:4096,budget_kb=0");
   for (int i = 0; i < 1024; i++) alloc();
   uintptr_t base = (uintptr_t)rt->heap.base_pointer();
   for (void *h : live) {
     uintptr_t obj = (uintptr_t)alaska::Mapping::translate(h);
-    EXPECT_EQ(rt->kbe->group_of(mapping(h)), (obj - base) / 4096 + 1);
+    EXPECT_EQ(rt->kbe->cohort_of(mapping(h)), (obj - base) / 4096 + 1);
   }
 }
 
 
-TEST_F(KbeTest, EpochGroupsByAllocationOrder) {
+TEST_F(KbeTest, EpochCohortsByAllocationOrder) {
   start("strategy=epoch:4,budget_kb=0");
   for (int i = 0; i < 8; i++) alloc();
-  for (int i = 0; i < 8; i++) EXPECT_EQ(rt->kbe->group_of(mapping(live[i])), (uint32_t)(i / 4 + 1));
-  // A reused HID joins the group of its new allocation, not its old group.
+  for (int i = 0; i < 8; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), (uint32_t)(i / 4 + 1));
+  // A reused HID joins the cohort of its new allocation, not its old cohort.
   auto *m = mapping(live[0]);
   free_handle(live[0]);
   void *again = alloc();
   ASSERT_EQ(mapping(again), m);
-  EXPECT_EQ(rt->kbe->group_of(m), 3u);
+  EXPECT_EQ(rt->kbe->cohort_of(m), 3u);
 }
 
 
@@ -293,14 +293,14 @@ TEST_F(KbeTest, CofaultClustersHandlesThatFaultTogether) {
   for (int i = 0; i < 256; i++) alloc();
   void *a = live[0], *b = live[1], *c = live[2];
   ASSERT_TRUE(mapping(a)->fault_pending());
-  ASSERT_NE(rt->kbe->group_of(mapping(a)), rt->kbe->group_of(mapping(b)));
+  ASSERT_NE(rt->kbe->cohort_of(mapping(a)), rt->kbe->cohort_of(mapping(b)));
 
   // a and b fault one after the other: they join one cluster. c starts the next.
   fault(a);
   fault(b);
   fault(c);
-  EXPECT_EQ(rt->kbe->group_of(mapping(a)), rt->kbe->group_of(mapping(b)));
-  EXPECT_NE(rt->kbe->group_of(mapping(a)), rt->kbe->group_of(mapping(c)));
+  EXPECT_EQ(rt->kbe->cohort_of(mapping(a)), rt->kbe->cohort_of(mapping(b)));
+  EXPECT_NE(rt->kbe->cohort_of(mapping(a)), rt->kbe->cohort_of(mapping(c)));
   EXPECT_EQ(rt->kbe->stats().moves, 3u);
   expect_consistent();
 
@@ -333,11 +333,11 @@ TEST_F(KbeTest, MeasureOffNeverTraces) {
 TEST_F(KbeTest, MeasurePrefetchUseAndWaste) {
   start("strategy=hid:4,budget_kb=1,measure=1");
   for (int i = 0; i < 256; i++) alloc();
-  // live[3..6] are HIDs 4 to 7: all four members of one group, which is evicted.
-  uint32_t g = rt->kbe->group_of(mapping(live[3]));
-  for (int i = 3; i < 7; i++) ASSERT_EQ(rt->kbe->group_of(mapping(live[i])), g);
+  // live[3..6] are HIDs 4 to 7: all four members of one cohort, which is evicted.
+  uint32_t g = rt->kbe->cohort_of(mapping(live[3]));
+  for (int i = 3; i < 7; i++) ASSERT_EQ(rt->kbe->cohort_of(mapping(live[i])), g);
   ASSERT_TRUE(mapping(live[3])->fault_pending());
-  // The allocations prefetched nothing: each group was new.
+  // The allocations prefetched nothing: each cohort was new.
   EXPECT_EQ(rt->kbe->stats().prefetch_handles, 0u);
 
   // A fault on live[3]: it is valid, the other three are on probation.
@@ -365,7 +365,7 @@ TEST_F(KbeTest, MeasurePrefetchUseAndWaste) {
   free_handle(live[5]);
   EXPECT_EQ(rt->kbe->stats().unused_handles, 1u);
 
-  // Evict the group: live[6] is still on probation, so it is unused too.
+  // Evict the cohort: live[6] is still on probation, so it is unused too.
   void *last = live[5];  // was live[6]
   for (size_t i = 7; i < live.size() && rt->kbe->is_resident(mapping(last)); i++)
     if (mapping(live[i])->fault_pending()) fault(live[i]);
