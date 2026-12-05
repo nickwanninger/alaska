@@ -13,6 +13,7 @@
 
 #include <alaska/heaps/Heap.hpp>
 #include <alaska/heaps/HeapPage.hpp>
+#include <alaska/heaps/ImmixPage.hpp>
 #include <alaska/handles/HandleTable.hpp>
 
 #include <alaska/handles/ObjectHeader.hpp>
@@ -83,6 +84,15 @@ namespace alaska {
     };
     SizeClassBin bins[alaska::num_size_classes];
 
+    // The ImmixPage heap (use_immix_heap). The hole is a bump region of the
+    // active page. The thread owns the other pages too: a page with at least
+    // ImmixPage::recycle_threshold free lines is on immix_recycle, the rest
+    // are on immix_full.
+    alaska::ImmixHole immix_hole;
+    alaska::ImmixPage *immix_active = nullptr;
+    struct list_head immix_recycle;
+    struct list_head immix_full;
+
    public:
     ThreadCache(int id, alaska::Runtime &rt);
     ~ThreadCache();
@@ -145,6 +155,16 @@ namespace alaska {
 
     // Rotate to a page with free space, acquiring from global heap if needed.
     alaska::SizedPage *rotate_sized_page(int cls);
+
+    // Allocate a slot of `bytes` (ImmixPage::slot_size) for `m` from the
+    // ImmixPage heap. Returns the object header.
+    inline alaska::ObjectHeader *immix_alloc(size_t bytes, alaska::Mapping &m);
+    // Make the hole fit `bytes`: find the next hole, or switch the active page.
+    void immix_refill(size_t bytes);
+    // Free the object at `ptr` in `page`, which this thread owns.
+    inline void immix_free_local(alaska::ImmixPage *page, void *ptr);
+    // Put `page` (not active) on immix_recycle or immix_full by its free lines.
+    void immix_file(alaska::ImmixPage *page);
   };
 
 
@@ -207,6 +227,29 @@ namespace alaska {
 
 
 
+
+
+  inline alaska::ObjectHeader *ThreadCache::immix_alloc(size_t bytes, alaska::Mapping &m) {
+    if (unlikely(bytes > (size_t)(immix_hole.limit - immix_hole.cursor))) immix_refill(bytes);
+
+    char *slot = immix_hole.cursor;
+    immix_hole.cursor = slot + bytes;
+    immix_active->add_object(slot, bytes);
+
+    auto *header = (alaska::ObjectHeader *)slot;
+    header->reset(m, bytes - sizeof(alaska::ObjectHeader));
+    return header;
+  }
+
+
+  inline void ThreadCache::immix_free_local(alaska::ImmixPage *page, void *ptr) {
+    long freed = page->release_object(ptr);
+    // A full page goes back to the recycle list when it has enough free lines.
+    if (unlikely(freed != 0 && !page->is_active() && !page->is_recyclable() &&
+                 page->free_lines() >= alaska::ImmixPage::recycle_threshold)) {
+      immix_file(page);
+    }
+  }
 
 
   inline alaska::Mapping *ThreadCache::new_mapping(void) {

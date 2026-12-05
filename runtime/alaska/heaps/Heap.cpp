@@ -126,6 +126,27 @@ namespace alaska {
   }
 
 
+  ImmixPage *Heap::get_immixpage(ThreadCache *owner) {
+    FTR_FUNCTION();
+    ck::scoped_lock lk(this->lock);  // TODO: don't lock.
+    // A new ImmixPage needs no setup beyond its constructor.
+    return this->find_or_alloc_page<ImmixPage>(immix_pages, owner, 1, [](auto p) {
+    });
+  }
+
+
+  void Heap::put_page(ImmixPage *page) {
+    FTR_FUNCTION();
+    ck::scoped_lock lk(this->lock);  // TODO: don't lock.
+    page->set_owner(nullptr);
+    if (page->available() > 0) {
+      immix_pages.move_to_available(page);
+    } else {
+      immix_pages.move_to_full(page);
+    }
+  }
+
+
   void Heap::dump(FILE *stream) {
     long i = 0;
 

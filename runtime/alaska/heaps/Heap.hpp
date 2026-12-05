@@ -14,6 +14,7 @@
 #include <alaska/handles/ObjectHeader.hpp>
 #include <alaska/heaps/HeapPage.hpp>
 #include <alaska/heaps/SizedPage.hpp>
+#include <alaska/heaps/ImmixPage.hpp>
 #include <alaska/heaps/SizeClass.hpp>
 #include <alaska/heaps/Magazine.hpp>
 #include <alaska/heaps/track.hpp>
@@ -70,6 +71,10 @@ namespace alaska {
 
 
     void put_page(alaska::SizedPage *page);
+
+    // Get an unowned ImmixPage, or a new one, and give it to `owner`.
+    alaska::ImmixPage *get_immixpage(ThreadCache *owner);
+    void put_page(alaska::ImmixPage *page);
 
     struct list_head m_nursery;  // active pages; head=newest, tail=oldest
     struct list_head m_elderly;  // pages promoted out of the nursery
@@ -163,6 +168,7 @@ namespace alaska {
     void *heap_end;
     void *heap_bump;
     alaska::Magazine<alaska::SizedPage> size_classes[alaska::num_size_classes];
+    alaska::Magazine<alaska::ImmixPage> immix_pages;
   };
 
 

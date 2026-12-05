@@ -55,10 +55,29 @@ namespace alaska {
       bins[i].active = nullptr;
       bins[i].rest = LIST_HEAD_INIT(bins[i].rest);
     }
+    immix_recycle = LIST_HEAD_INIT(immix_recycle);
+    immix_full = LIST_HEAD_INIT(immix_full);
     this->current_slab = runtime.handle_table.fresh_slab();
   }
 
   ThreadCache::~ThreadCache() {
+    if (immix_active != nullptr) {
+      immix_active->deactivate();
+      immix_file(immix_active);
+      immix_active = nullptr;
+      immix_hole = alaska::ImmixHole{};
+    }
+    auto put_pages = [&](struct list_head *list) {
+      ImmixPage *entry, *temp;
+      list_for_each_entry_safe(entry, temp, list, recycle_list) {
+        list_del_init(&entry->recycle_list);
+        entry->set_recyclable(false);
+        runtime.heap.put_page(entry);
+      }
+    };
+    put_pages(&immix_recycle);
+    put_pages(&immix_full);
+
     for (size_class_t i = 0; i < alaska::num_size_classes; i++) {
       if (bins[i].active) {
         list_del_init(&bins[i].active->tc_list);
@@ -117,6 +136,96 @@ namespace alaska {
 
 
 
+  void ThreadCache::immix_file(ImmixPage *page) {
+    list_del_init(&page->recycle_list);
+    bool recyclable = page->free_lines() >= ImmixPage::recycle_threshold;
+    page->set_recyclable(recyclable);
+    list_add(&page->recycle_list, recyclable ? &immix_recycle : &immix_full);
+  }
+
+
+  __attribute__((noinline)) void ThreadCache::immix_refill(size_t bytes) {
+    FTR_FUNCTION();
+    immix_stats.refills++;
+
+    // 1. The next hole of the active page.
+    if (immix_active != nullptr) {
+      auto hole = immix_active->find_hole(immix_hole.limit, bytes);
+      if (hole.cursor != nullptr) {
+        immix_stats.active_holes++;
+        immix_stats.hole_bytes += hole.limit - hole.cursor;
+        immix_hole = hole;
+        return;
+      }
+
+      immix_active->deactivate();
+      immix_active->drain_remote();
+      immix_file(immix_active);
+      immix_active = nullptr;
+      immix_hole = alaska::ImmixHole{};
+    }
+
+    while (true) {
+      // 2. A page from the recycle list, newest first. A page with no hole
+      // for `bytes` goes to the full list.
+      while (!list_empty(&immix_recycle)) {
+        auto *page = list_first_entry(&immix_recycle, ImmixPage, recycle_list);
+        page->drain_remote();
+        auto hole = page->find_hole(page->first_line(), bytes);
+        list_del_init(&page->recycle_list);
+        page->set_recyclable(false);
+        if (hole.cursor == nullptr) {
+          immix_stats.recycle_misses++;
+          list_add(&page->recycle_list, &immix_full);
+          continue;
+        }
+
+        immix_stats.recycled_pages++;
+        immix_stats.hole_bytes += hole.limit - hole.cursor;
+        page->activate();
+        immix_active = page;
+        immix_hole = hole;
+        runtime.heap.reset_age(*page);
+        return;
+      }
+
+      // 3. Apply the remote frees of the full pages. If a page becomes
+      // recyclable, try the recycle list again.
+      bool recycled = false;
+      immix_stats.full_walks++;
+      ImmixPage *entry, *temp;
+      list_for_each_entry_safe(entry, temp, &immix_full, recycle_list) {
+        if (!entry->has_remote()) continue;
+        entry->drain_remote();
+        if (entry->free_lines() >= ImmixPage::recycle_threshold) {
+          immix_file(entry);
+          recycled = true;
+        }
+      }
+      if (recycled) continue;
+
+      // 4. A page from the global heap: an unowned page or a new one.
+      heap_churn++;
+      immix_stats.heap_pages++;
+      auto *page = runtime.heap.get_immixpage(this);
+      page->drain_remote();
+      auto hole = page->find_hole(page->first_line(), bytes);
+      if (hole.cursor == nullptr) {
+        list_add(&page->recycle_list, &immix_full);
+        continue;
+      }
+
+      immix_stats.hole_bytes += hole.limit - hole.cursor;
+      page->activate();
+      immix_active = page;
+      immix_hole = hole;
+      runtime.heap.reset_age(*page);
+      return;
+    }
+  }
+
+
+
   void ThreadCache::maybe_collect(size_t size) {
     if (++this->generic_count >= 100) {
       this->generic_collect_count += this->generic_count;
@@ -133,6 +242,12 @@ namespace alaska {
 
 
   alaska::ObjectHeader *ThreadCache::allocate_object(size_t size, alaska::Mapping &m) {
+    if constexpr (alaska::use_immix_heap) {
+      auto *header = immix_alloc(ImmixPage::slot_size(size), m);
+      m.set_pointer(header->data());
+      return header;
+    }
+
     // This code has been optimized to carefully control the number of branches,
     // and loads, in the hot path. Edit this with great care.
     int cls = alaska::size_to_class(size);
@@ -207,6 +322,12 @@ namespace alaska {
     if (unlikely(size == 0)) return NULL;
     void *result = nullptr;
 
+    if constexpr (alaska::use_immix_heap) {
+      auto *header = immix_alloc(ImmixPage::slot_size(size), m);
+      m.set_pointer(header->data());
+      return m.to_handle(0);
+    }
+
     maybe_collect(size);
 
     ALASKA_ASSERT(size < alaska::max_large_size,
@@ -251,6 +372,11 @@ namespace alaska {
       return runtime.huge_allocator.alloc(size);
     }
 
+    // SizedPage gives NULL for size 0 through the empty size class 0.
+    if constexpr (alaska::use_immix_heap) {
+      if (unlikely(size == 0)) return NULL;
+    }
+
 
 
     // Allocate a mapping. This *must* succeed (it is an error to return null).
@@ -265,6 +391,13 @@ namespace alaska {
 
     htfl.pop_unchecked(mp);
     auto *mapping = (alaska::Mapping *)mp;
+
+    if constexpr (alaska::use_immix_heap) {
+      auto *header = immix_alloc(ImmixPage::slot_size(size), *mapping);
+      mapping->set_pointer(header->data());
+      return mapping->to_handle(0);
+    }
+
     alaska::SizedPage *sp = bins[alaska::size_to_class(size)].active;
 
     // The sized page must not be null.
@@ -372,7 +505,11 @@ namespace alaska {
     // Now the slow path.
     if (likely(heap_owned)) {
       FTR_SCOPE("LocalFree");
-      heap_page->release_local(*m, ptr);
+      if constexpr (alaska::use_immix_heap) {
+        immix_free_local((ImmixPage *)heap_page, ptr);
+      } else {
+        heap_page->release_local(*m, ptr);
+      }
     } else {
       FTR_SCOPE("RemoteFree");
       heap_page->release_remote(*m, ptr);
@@ -403,6 +540,12 @@ namespace alaska {
 
     if (unlikely(size >= alaska::max_large_size)) {
       return runtime.huge_allocator.alloc(size);
+    }
+
+    if constexpr (alaska::use_immix_heap) {
+      void *data = immix_alloc(ImmixPage::slot_size(size), m)->data();
+      m.set_pointer(data);
+      return data;
     }
 
     int cls = alaska::size_to_class(size);
@@ -440,6 +583,13 @@ namespace alaska {
     // auto *mapping = (alaska::Mapping *)0x400000008UL;
     auto *mapping = alaska::Mapping::from_handle_id(1);
 #endif
+
+    if constexpr (alaska::use_immix_heap) {
+      if (unlikely(size == 0)) return NULL;
+      void *data = immix_alloc(ImmixPage::slot_size(size), *mapping)->data();
+      mapping->set_pointer(data);
+      return data;
+    }
 
     int cls = alaska::size_to_class(size);
     alaska::SizedPage *sp = bins[cls].active;
@@ -517,7 +667,11 @@ namespace alaska {
       // Now the slow path.
       if (likely(heap_owned)) {
         FTR_SCOPE("LocalFree");
-        heap_page->release_local(*m, ptr);
+        if constexpr (alaska::use_immix_heap) {
+          immix_free_local((ImmixPage *)heap_page, ptr);
+        } else {
+          heap_page->release_local(*m, ptr);
+        }
       } else {
         FTR_SCOPE("RemoteFree");
         heap_page->release_remote(*m, ptr);
