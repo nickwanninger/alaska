@@ -148,14 +148,17 @@ namespace alaska {
     size_t last = line_of(slot + h->real_object_size() - 1);
     h->handle_id = 0;
 
+    // No branch depends on the counts: whether a line becomes free is not
+    // predictable, and a mispredict costs more than the bit operations.
     long freed = 0;
     for (size_t l = first; l <= last; l++) {
       ALASKA_ASSERT(m_count[l] != 0, "ImmixPage line count underflow");
-      if (--m_count[l] != 0) continue;
+      uint64_t empty = --m_count[l] == 0;
       // A line of the held hole goes back to the bitmap in return_hole().
-      if (l >= m_hole_lo && l < m_hole_hi) continue;
-      set_free(l);
-      freed++;
+      uint64_t in_hole = l - m_hole_lo < (size_t)(m_hole_hi - m_hole_lo);
+      uint64_t now_free = empty & (in_hole ^ 1);
+      m_free[l / 64] |= now_free << (l % 64);
+      freed += now_free;
     }
 
     m_free_lines += freed;

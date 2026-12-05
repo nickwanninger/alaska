@@ -243,9 +243,10 @@ namespace alaska {
 
 
   inline void ThreadCache::immix_free_local(alaska::ImmixPage *page, void *ptr) {
-    long freed = page->release_object(ptr);
+    page->release_object(ptr);
     // A full page goes back to the recycle list when it has enough free lines.
-    if (unlikely(freed != 0 && !page->is_active() && !page->is_recyclable() &&
+    // The page state comes first: it changes less often than the free lines.
+    if (unlikely(!page->is_active() && !page->is_recyclable() &&
                  page->free_lines() >= alaska::immix_config.recycle_lines)) {
       immix_file(page);
     }
