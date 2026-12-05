@@ -18,15 +18,52 @@
 namespace alaska {
 
   ImmixStats immix_stats;
+  ImmixConfig immix_config;
+
+
+  void immix_config_from_env(void) {
+    const char *env = getenv("ALASKA_IMMIX");
+    if (env == nullptr) return;
+
+    const char *p = env;
+    while (*p != '\0') {
+      size_t klen = strcspn(p, "=,");
+      if (p[klen] != '=') {
+        alaska::printf("ALASKA_IMMIX: expected key=value in '%s'. Aborting.\n", env);
+        abort();
+      }
+      char *end = nullptr;
+      unsigned long value = strtoul(p + klen + 1, &end, 10);
+      if (end == p + klen + 1 || (*end != ',' && *end != '\0') || value == 0 ||
+          value >= ImmixPage::num_lines) {
+        alaska::printf("ALASKA_IMMIX: '%.*s' needs a value from 1 to %zu in '%s'. Aborting.\n",
+                       (int)klen, p, ImmixPage::num_lines - 1, env);
+        abort();
+      }
+
+      if (klen == 7 && strncmp(p, "recycle", 7) == 0) {
+        immix_config.recycle_lines = value;
+      } else if (klen == 8 && strncmp(p, "min_hole", 8) == 0) {
+        immix_config.min_hole_lines = value;
+      } else {
+        alaska::printf("ALASKA_IMMIX: unknown key '%.*s' (recycle, min_hole). Aborting.\n",
+                       (int)klen, p);
+        abort();
+      }
+      p = *end == ',' ? end + 1 : end;
+    }
+  }
 
   static void __attribute__((destructor)) immix_print_stats(void) {
     if (getenv("ALASKA_IMMIX_STATS") == nullptr) return;
     auto &s = immix_stats;
     fprintf(stderr,
-            "ALASKA_IMMIX refills=%lu active_holes=%lu recycled_pages=%lu recycle_misses=%lu "
+            "ALASKA_IMMIX recycle=%zu min_hole=%zu refills=%lu active_holes=%lu recycled_pages=%lu "
+            "recycle_misses=%lu "
             "heap_pages=%lu full_walks=%lu hole_bytes=%lu scanned_words=%lu\n",
-            s.refills, s.active_holes, s.recycled_pages, s.recycle_misses, s.heap_pages,
-            s.full_walks, s.hole_bytes, s.scanned_words);
+            immix_config.recycle_lines, immix_config.min_hole_lines, s.refills, s.active_holes,
+            s.recycled_pages, s.recycle_misses, s.heap_pages, s.full_walks, s.hole_bytes,
+            s.scanned_words);
   }
 
 
@@ -71,7 +108,7 @@ namespace alaska {
       size_t start = next_line(l, true);
       if (start == num_lines) return ImmixHole{};
       l = next_line(start, false);
-      if (l - start < lines_needed) continue;
+      if (l - start < lines_needed || l - start < immix_config.min_hole_lines) continue;
 
       // Hold the lines: clear their free bits.
       for (size_t i = start; i < l; i++) {

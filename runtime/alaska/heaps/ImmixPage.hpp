@@ -102,7 +102,7 @@ namespace alaska {
     // of lines that became free.
     long release_object(void *ptr) { return remove_object(ObjectHeader::from(ptr)); }
 
-    // The owner keeps a page with recycle_threshold free lines on its recycle list.
+    // The owner keeps a page with immix_config.recycle_lines free lines on its recycle list.
     bool is_recyclable(void) const { return m_recyclable; }
     void set_recyclable(bool r) { m_recyclable = r; }
 
@@ -145,9 +145,21 @@ namespace alaska {
    public:
     // Membership in the owner's lists of recyclable and full pages.
     struct list_head recycle_list;
-    // The free lines that put a full page back on the recycle list.
-    static constexpr size_t recycle_threshold = num_lines / 8;
   };
+
+
+  // Settings of the ImmixPage heap. The Heap constructor reads them from
+  // ALASKA_IMMIX="recycle=N,min_hole=N" (either key may be left out).
+  struct ImmixConfig {
+    // The free lines that put a page on its owner's recycle list.
+    size_t recycle_lines = ImmixPage::num_lines / 8;
+    // take_hole() skips holes with fewer lines than this.
+    size_t min_hole_lines = 1;
+  };
+  extern ImmixConfig immix_config;
+
+  // Parse ALASKA_IMMIX into immix_config. Aborts on a bad value.
+  void immix_config_from_env(void);
 
 
   inline void ImmixPage::add_object(char *slot, size_t bytes) {

@@ -138,7 +138,7 @@ namespace alaska {
 
   void ThreadCache::immix_file(ImmixPage *page) {
     list_del_init(&page->recycle_list);
-    bool recyclable = page->free_lines() >= ImmixPage::recycle_threshold;
+    bool recyclable = page->free_lines() >= immix_config.recycle_lines;
     page->set_recyclable(recyclable);
     list_add(&page->recycle_list, recyclable ? &immix_recycle : &immix_full);
   }
@@ -186,7 +186,6 @@ namespace alaska {
         page->activate();
         immix_active = page;
         immix_hole = hole;
-        runtime.heap.reset_age(*page);
         return;
       }
 
@@ -198,7 +197,7 @@ namespace alaska {
       list_for_each_entry_safe(entry, temp, &immix_full, recycle_list) {
         if (!entry->has_remote()) continue;
         entry->drain_remote();
-        if (entry->free_lines() >= ImmixPage::recycle_threshold) {
+        if (entry->free_lines() >= immix_config.recycle_lines) {
           immix_file(entry);
           recycled = true;
         }
@@ -220,7 +219,6 @@ namespace alaska {
       page->activate();
       immix_active = page;
       immix_hole = hole;
-      runtime.heap.reset_age(*page);
       return;
     }
   }

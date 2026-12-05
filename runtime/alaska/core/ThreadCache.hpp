@@ -86,7 +86,7 @@ namespace alaska {
 
     // The ImmixPage heap (use_immix_heap). The hole is a bump region of the
     // active page. The thread owns the other pages too: a page with at least
-    // ImmixPage::recycle_threshold free lines is on immix_recycle, the rest
+    // immix_config.recycle_lines free lines is on immix_recycle, the rest
     // are on immix_full.
     alaska::ImmixHole immix_hole;
     alaska::ImmixPage *immix_active = nullptr;
@@ -246,7 +246,7 @@ namespace alaska {
     long freed = page->release_object(ptr);
     // A full page goes back to the recycle list when it has enough free lines.
     if (unlikely(freed != 0 && !page->is_active() && !page->is_recyclable() &&
-                 page->free_lines() >= alaska::ImmixPage::recycle_threshold)) {
+                 page->free_lines() >= alaska::immix_config.recycle_lines)) {
       immix_file(page);
     }
   }

@@ -69,6 +69,8 @@ namespace alaska {
                   "Failed to allocate the heap's backing memory. Aborting.");
     madvise(heap_start, heap_size, MADV_NOHUGEPAGE);
 
+    immix_config_from_env();
+
     heap_bump = heap_start;
     heap_bump = (void *)(((uintptr_t)heap_bump + alaska::page_size - 1) & ~(alaska::page_size - 1));
     heap_end = (void *)((uintptr_t)heap_start + heap_size);
