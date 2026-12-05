@@ -11,6 +11,7 @@
 #include <alaska/kbe/Service.hpp>
 #include <alaska/kbe/Strategy.hpp>
 #include <alaska/handles/ObjectHeader.hpp>
+#include <alaska/util/HtlbCache.hpp>
 #include <ck/lock.h>
 #include <ck/ring.h>
 #include <stdlib.h>
@@ -63,8 +64,31 @@ namespace alaska::kbe {
           return false;
         }
         measure = val[0] == '1';
+      } else if ((klen == 5 && !strncmp(p, "trace", 5)) || (klen == 11 && !strncmp(p, "trace_queue", 11)) ||
+                 (klen == 4 && !strncmp(p, "poll", 4))) {
+        uint64_t v;
+        if (!parse_u64(val, vlen, &v)) {
+          snprintf(err, errlen, "%.*s '%.*s' is not a number", (int)klen, p, (int)vlen, val);
+          return false;
+        }
+        if (klen == 5) {
+          trace = v;
+        } else if (klen == 11) {
+          if (v == 0 || v > max_trace_queue) {
+            snprintf(err, errlen, "trace_queue %lu must be 1 to %lu", v, max_trace_queue);
+            return false;
+          }
+          trace_queue = v;
+        } else {
+          if (v == 0) {
+            snprintf(err, errlen, "poll must be > 0");
+            return false;
+          }
+          poll = v;
+        }
       } else {
-        snprintf(err, errlen, "unknown key '%.*s' (strategy, budget_kb, measure)", (int)klen, p);
+        snprintf(err, errlen, "unknown key '%.*s' (strategy, budget_kb, measure, trace, trace_queue, poll)",
+                 (int)klen, p);
         return false;
       }
       p += len;
@@ -81,12 +105,14 @@ namespace alaska::kbe {
             "spurious_faults=%lu moves=%lu alloc_fills=%lu alloc_fill_handles=%lu evictions=%lu "
             "evicted_handles=%lu evicted_bytes=%lu resident_peak=%lu resident_bytes_peak=%lu "
             "measure=%d prefetch_handles=%lu prefetch_bytes=%lu used_handles=%lu used_bytes=%lu "
-            "unused_handles=%lu unused_bytes=%lu\n",
+            "unused_handles=%lu unused_bytes=%lu trace=%lu trace_queue=%lu poll=%lu trace_hits=%lu "
+            "trace_pushes=%lu trace_drops=%lu trace_polls=%lu trace_popped=%lu\n",
             strategy_name(), m_config.budget_kb, s.faults, s.fault_handles, s.fault_bytes,
             s.spurious_faults, s.moves, s.alloc_fills, s.alloc_fill_handles, s.evictions,
             s.evicted_handles, s.evicted_bytes, s.resident_peak, s.resident_bytes_peak,
             m_config.measure ? 1 : 0, s.prefetch_handles, s.prefetch_bytes, s.used_handles,
-            s.used_bytes, s.unused_handles, s.unused_bytes);
+            s.used_bytes, s.unused_handles, s.unused_bytes, m_config.trace, m_config.trace_queue,
+            m_config.poll, s.trace_hits, s.trace_pushes, s.trace_drops, s.trace_polls, s.trace_popped);
   }
 
 
@@ -97,6 +123,11 @@ namespace alaska::kbe {
 
   // The service for one strategy S (see Strategy.hpp for its members). One
   // lock covers all state; the strategy is called with it held.
+  //
+  // The traced bit (60) of a valid handle has two uses: probation (measure=1)
+  // and the sampling trace (trace=K). The per-HID flags record which; the bit
+  // is set while a valid handle has a flag, and it is clear while the handle
+  // is invalid.
   template <typename S>
   class ServiceImpl final : public Service {
    public:
@@ -106,14 +137,19 @@ namespace alaska::kbe {
         : Service(config)
         , m_strategy(args...)
         , m_budget_bytes(config.budget_kb * 1024)
-        , m_fifo(CohortTable::max_cohorts) {
+        , m_fifo(CohortTable::max_cohorts)
+        , m_trace(config.trace_queue) {
       m_resident = map<uint8_t>(CohortTable::max_cohorts);
       m_cohort_bytes = map<uint64_t>(CohortTable::max_cohorts);
+      m_flags = map<uint8_t>(CohortTable::max_hids);
+      m_window = map<uint64_t>(config.trace_queue);
     }
 
     ~ServiceImpl() override {
       munmap(m_resident, CohortTable::max_cohorts * sizeof(uint8_t));
       munmap(m_cohort_bytes, CohortTable::max_cohorts * sizeof(uint64_t));
+      munmap(m_flags, CohortTable::max_hids * sizeof(uint8_t));
+      munmap(m_window, m_config.trace_queue * sizeof(uint64_t));
     }
 
     void on_alloc(alaska::Mapping *m) override {
@@ -122,6 +158,8 @@ namespace alaska::kbe {
       uint64_t size = alaska::ObjectHeader::from(object)->object_size();
 
       ck::scoped_lock l(m_lock);
+      m_flags[hid] = sampled(hid) ? sampled_flag : 0;
+      if (m_flags[hid]) m->try_update_bits(HTE_MASK_TRACED, 0);
       uint32_t cid = m_strategy.on_alloc(hid, object, size);
       if (m_resident[cid]) {
         add_bytes(cid, size);
@@ -139,18 +177,25 @@ namespace alaska::kbe {
       ck::scoped_lock l(m_lock);
       uint32_t cid = m_strategy.cohort_of(hid);
       if (cid != CohortTable::none && m_resident[cid]) sub_bytes(cid, object_size(hid));
-      if (m_config.measure && HTE_IS_TRACED(m->get_raw_value())) {
+      if (m_flags[hid] & probation_flag) {
         // Freed while on probation: prefetched, but never used.
         m_stats.unused_handles++;
         m_stats.unused_bytes += object_size(hid);
       }
+      m_flags[hid] = 0;
+      if (m_config.trace) m_htlb.invalidate(hid);
       m_strategy.on_free(hid);
     }
 
     void on_fault(alaska::Mapping *m) override {
       uint64_t hid = m->handle_id();
       ck::scoped_lock l(m_lock);
-      if (m_config.measure && first_use(m, hid)) return;
+      uint64_t v = m->get_raw_value();
+      if (HTE_IS_TRACED(v) && !HTE_IS_PENDING(v)) {
+        on_traced(m, hid);
+        return;
+      }
+      if (m_flags[hid] & sampled_flag) refill(hid);
       m_stats.faults++;
       uint32_t cid = m_strategy.cohort_of(hid);
       if (cid == CohortTable::none || m_resident[cid]) {
@@ -217,12 +262,7 @@ namespace alaska::kbe {
         validate(hid, size);
         return;
       }
-      uint64_t prev;
-      if (alaska::Mapping::from_handle_id(hid)->try_update_bits(HTE_MASK_PENDING, HTE_MASK_TRACED, &prev) &&
-          (prev & HTE_MASK_TRACED)) {
-        m_stats.unused_handles++;
-        m_stats.unused_bytes += size;
-      }
+      invalidate(hid);
     }
 
     // Make the new, empty cohort `cid` resident, so moves into it keep handles valid.
@@ -242,18 +282,64 @@ namespace alaska::kbe {
       return (T *)p;
     }
 
-    // A translation of a handle on probation (traced, not invalid): count its
-    // first use and let the access go on. Returns false if `m` is not on probation.
-    bool first_use(alaska::Mapping *m, uint64_t hid) {
-      uint64_t v = m->get_raw_value();
-      if (!HTE_IS_TRACED(v) || HTE_IS_PENDING(v)) return false;
-      if (m->try_update_bits(0, HTE_MASK_TRACED)) {
+    static constexpr uint8_t probation_flag = 1;  // measure=1: prefetched, not used yet
+    static constexpr uint8_t sampled_flag = 2;    // trace=K: in the sampling trace
+
+    bool sampled(uint64_t hid) const {
+      if (m_config.trace == 0) return false;
+      return ((hid * 0x9e3779b97f4a7c15UL) >> 32) % m_config.trace == 0;
+    }
+
+    // A translation of a valid handle with the traced bit: not a fault. On
+    // probation, its first use is counted; a sampled handle goes to the trace.
+    // The access goes on.
+    void on_traced(alaska::Mapping *m, uint64_t hid) {
+      uint8_t f = m_flags[hid];
+      if (f & sampled_flag) refill(hid);
+      if (f & probation_flag) {
+        m_flags[hid] = f & ~probation_flag;
         m_stats.used_handles++;
         m_stats.used_bytes += object_size(hid);
         m_trigger = hid;
         m_strategy.on_touch(hid, *this);
       }
-      return true;
+      if (m_flags[hid] == 0) m->try_update_bits(0, HTE_MASK_TRACED);
+    }
+
+    // A translation of the sampled handle `hid`. If it misses the HTLB model,
+    // it is a refill: push it to the trace queue, and poll after `poll` pushes.
+    void refill(uint64_t hid) {
+      if (m_htlb.access(hid)) {
+        m_stats.trace_hits++;
+        return;
+      }
+      if (m_trace.is_full()) {
+        m_trace.pop();
+        m_stats.trace_drops++;
+      }
+      m_trace.push(hid);
+      m_stats.trace_pushes++;
+      if (++m_since_poll < m_config.poll) return;
+      m_since_poll = 0;
+      size_t n = 0;
+      while (!m_trace.is_empty()) m_window[n++] = m_trace.pop();
+      m_stats.trace_polls++;
+      m_stats.trace_popped += n;
+      m_strategy.on_trace(m_window, n, *this);
+    }
+
+    // Make the valid handle `hid` invalid. Returns false if it was not valid.
+    bool invalidate(uint64_t hid) {
+      uint64_t old;
+      bool changed = alaska::Mapping::from_handle_id(hid)->try_update_bits(HTE_MASK_PENDING, HTE_MASK_TRACED, &old);
+      if (m_flags[hid] & probation_flag) {
+        // Still on probation: prefetched, but never used.
+        m_flags[hid] &= ~probation_flag;
+        m_stats.unused_handles++;
+        m_stats.unused_bytes += object_size(hid);
+      }
+      if (m_config.trace) m_htlb.invalidate(hid);
+      return changed && !(old & HTE_MASK_PENDING);
     }
 
     void note_peak(void) {
@@ -283,11 +369,12 @@ namespace alaska::kbe {
       auto *m = alaska::Mapping::from_handle_id(hid);
       if (!HTE_IS_PENDING(m->get_raw_value())) return false;
       bool probation = m_config.measure && hid != m_trigger;
+      uint8_t flags = m_flags[hid] | (probation ? probation_flag : 0);
       uint64_t old;
-      if (!m->try_update_bits(probation ? HTE_MASK_TRACED : 0,
-                              HTE_MASK_PENDING | (probation ? 0 : HTE_MASK_TRACED), &old) ||
+      if (!m->try_update_bits(flags ? HTE_MASK_TRACED : 0, HTE_MASK_PENDING | (flags ? 0 : HTE_MASK_TRACED), &old) ||
           !(old & HTE_MASK_PENDING))
         return false;
+      m_flags[hid] = flags;
       m_valid_handles++;
       m_valid_bytes += size;
       if (probation) {
@@ -316,17 +403,7 @@ namespace alaska::kbe {
 
     void evict(uint32_t cid) {
       uint64_t handles = 0;
-      m_strategy.for_each_handle_in_cohort(cid, [&](uint64_t hid) {
-        uint64_t old;
-        if (!alaska::Mapping::from_handle_id(hid)->try_update_bits(HTE_MASK_PENDING, HTE_MASK_TRACED, &old))
-          return;
-        if (!(old & HTE_MASK_PENDING)) handles++;
-        if (old & HTE_MASK_TRACED) {
-          // Still on probation: prefetched, but never used.
-          m_stats.unused_handles++;
-          m_stats.unused_bytes += object_size(hid);
-        }
-      });
+      m_strategy.for_each_handle_in_cohort(cid, [&](uint64_t hid) { handles += invalidate(hid); });
       m_resident[cid] = 0;
       m_nresident--;
       m_resident_bytes -= m_cohort_bytes[cid];
@@ -334,6 +411,7 @@ namespace alaska::kbe {
       m_stats.evicted_handles += handles;
       m_stats.evicted_bytes += m_cohort_bytes[cid];
       m_cohort_bytes[cid] = 0;
+      m_strategy.on_evict(cid);
     }
 
     // Evict the oldest cohorts, but not `keep`, until the resident bytes fit the budget.
@@ -362,6 +440,11 @@ namespace alaska::kbe {
     uint64_t m_trigger = 0;  // the handle of the fault or allocation in progress
     uint64_t m_valid_handles = 0, m_valid_bytes = 0;  // made valid, for the fault counts
     ck::ring<uint32_t> m_fifo;  // the resident cohorts, oldest first
+    uint8_t *m_flags = nullptr;  // per HID: probation_flag, sampled_flag
+    ck::ring<uint64_t> m_trace;  // the trace queue (trace=K)
+    uint64_t *m_window = nullptr;  // the entries of one poll
+    uint64_t m_since_poll = 0;
+    alaska::HtlbCache<8, 4> m_htlb;  // the HTLB model for refills
   };
 
 
@@ -419,6 +502,13 @@ namespace alaska::kbe {
     if (is("gen")) return new ServiceImpl<GenStrategy>(config, n, has_m ? m : 65536);
     if (is("sizeclass")) return new ServiceImpl<SizeClassStrategy>(config, n);
     if (is("site")) return new ServiceImpl<SiteStrategy>(config, n);
+    if (is("trace")) {
+      if (!config.trace) {
+        snprintf(err, errlen, "trace:%lu learns from the sampling trace: it needs trace=K", n);
+        return nullptr;
+      }
+      return new ServiceImpl<TraceStrategy>(config, n);
+    }
     if (is("edge")) {
       if (!config.measure) {
         snprintf(err, errlen, "edge:%lu learns from first touches: it needs measure=1", n);
@@ -427,7 +517,7 @@ namespace alaska::kbe {
       return new ServiceImpl<EdgeStrategy>(config, n);
     }
     snprintf(err, errlen, "unknown strategy '%.*s' (hid, page, epoch, cofault, bfs, dfs, bfs-all, dfs-all, gen, "
-             "sizeclass, site, edge)",
+             "sizeclass, site, edge, trace)",
              (int)len, s);
     return nullptr;
   }

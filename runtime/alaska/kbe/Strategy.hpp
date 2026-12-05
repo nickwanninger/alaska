@@ -19,6 +19,7 @@
 #include <alaska/heaps/SizeClass.hpp>
 #include <sys/mman.h>
 #include <alaska/kbe/CohortTable.hpp>
+#include <ck/ring.h>
 
 // Cohort strategies for the handle fault emulation (Service.hpp).
 //
@@ -48,6 +49,12 @@
 //   template <typename G> void on_touch(uint64_t hid, G &cohorts);
 //       measure=1 only: the first use of `hid`, a prefetched handle. The
 //       strategy can regroup; moves between resident cohorts keep handles valid.
+//   template <typename G> void on_trace(const uint64_t *hids, size_t n, G &cohorts);
+//       trace=K only: a poll of the trace queue. `hids` are the refills of
+//       sampled handles, oldest first; an entry can be freed or evicted since.
+//       The strategy can regroup as in on_touch.
+//   void on_evict(uint32_t cid);
+//       The service evicted cohort `cid`.
 //   void reassign(uint64_t hid, uint32_t cid);
 //       Only for strategies that call cohorts.move.
 //
@@ -73,6 +80,9 @@ namespace alaska::kbe {
     void on_fault(uint64_t, G &) {}
     template <typename G>
     void on_touch(uint64_t, G &) {}
+    template <typename G>
+    void on_trace(const uint64_t *, size_t, G &) {}
+    void on_evict(uint32_t) {}
   };
 
 
@@ -324,14 +334,24 @@ namespace alaska::kbe {
   };
 
 
-  // A strategy whose cohorts are made at run time, with IDs from dynamic_base up.
+  // A strategy whose cohorts are made at run time, with IDs from dynamic_base
+  // up. The ID of a cohort that is empty when it is evicted is used again.
   class DynamicStrategy : public TableStrategy {
+   public:
+    DynamicStrategy(void)
+        : m_free(CohortTable::max_cohorts - dynamic_base) {}
+    void on_evict(uint32_t cid) {
+      if (cid >= dynamic_base && m_table.members(cid) == 0) m_free.push(cid);
+    }
+
    protected:
     uint32_t new_cohort(const char *name) {
+      if (!m_free.is_empty()) return m_free.pop();
       if (m_next >= CohortTable::max_cohorts) cohort_overflow(name, m_next);
       return (uint32_t)m_next++;
     }
     uint64_t m_next = dynamic_base;
+    ck::ring<uint32_t> m_free;  // empty, evicted cohorts
   };
 
 
@@ -592,6 +612,53 @@ namespace alaska::kbe {
     uint64_t m_n;
     Site *m_sites;
     uint64_t m_next = 1;
+    char m_name[32];
+  };
+
+
+
+  // trace:N - cohorts from the sampling trace (trace=K). Each new handle
+  // starts alone. At each poll, the sampled handles that the program used
+  // since the last poll (in refill order) join new cohorts: the first N
+  // distinct handles make one cohort, the next N the next, and so on. Only
+  // resident handles join, so a poll does not make a handle valid. A handle
+  // leaves its old cohort, so a cohort holds the objects of one window of
+  // use. The idea: objects that the program uses close in time are used
+  // together again.
+  class TraceStrategy final : public DynamicStrategy {
+   public:
+    explicit TraceStrategy(uint64_t n) {
+      m_n = n;
+      snprintf(m_name, sizeof(m_name), "trace:%lu", n);
+    }
+    const char *name(void) const { return m_name; }
+    uint32_t on_alloc(uint64_t hid, void *, size_t) {
+      uint64_t cid = hid + 1;
+      if (cid >= dynamic_base) cohort_overflow(m_name, cid);
+      m_table.insert(hid, (uint32_t)cid);
+      return (uint32_t)cid;
+    }
+
+    template <typename G>
+    void on_trace(const uint64_t *hids, size_t n, G &cohorts) {
+      uint32_t cid = CohortTable::none;
+      uint64_t count = 0;
+      for (size_t i = 0; i < n; i++) {
+        uint32_t old = m_table.cohort_of(hids[i]);
+        if (old == CohortTable::none || !cohorts.is_resident(old)) continue;
+        if (old == cid) continue;  // already in this window's cohort
+        if (cid == CohortTable::none || count == m_n) {
+          cid = new_cohort(m_name);
+          cohorts.open(cid);
+          count = 0;
+        }
+        cohorts.move(hids[i], cid);
+        count++;
+      }
+    }
+
+   private:
+    uint64_t m_n;
     char m_name[32];
   };
 

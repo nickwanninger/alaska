@@ -39,6 +39,13 @@ TEST(KbeConfig, Parse) {
   EXPECT_FALSE(c.measure);
   ASSERT_TRUE(parse("measure=1", c));
   EXPECT_TRUE(c.measure);
+  EXPECT_EQ(c.trace, 0u);
+  EXPECT_EQ(c.trace_queue, 32u);
+  EXPECT_EQ(c.poll, 32u);
+  ASSERT_TRUE(parse("trace=4,trace_queue=16,poll=64", c));
+  EXPECT_EQ(c.trace, 4u);
+  EXPECT_EQ(c.trace_queue, 16u);
+  EXPECT_EQ(c.poll, 64u);
 }
 
 TEST(KbeConfig, Reject) {
@@ -50,6 +57,10 @@ TEST(KbeConfig, Reject) {
   EXPECT_FALSE(parse("cohort=4", c));
   EXPECT_FALSE(parse("measure=2", c));
   EXPECT_FALSE(parse("measure=", c));
+  EXPECT_FALSE(parse("trace=x", c));
+  EXPECT_FALSE(parse("trace_queue=0", c));
+  EXPECT_FALSE(parse("trace_queue=5000", c));
+  EXPECT_FALSE(parse("poll=0", c));
 }
 
 TEST(KbeStrategy, Make) {
@@ -89,6 +100,11 @@ TEST(KbeStrategy, MakeWithMeasure) {
   s = alaska::kbe::try_create("strategy=gen:64", heap, err, sizeof(err));
   ASSERT_NE(s, nullptr) << err;
   EXPECT_STREQ(s->strategy_name(), "gen:64:65536");
+  delete s;
+  EXPECT_FALSE(strategy_ok("trace:8"));  // needs trace=K
+  s = alaska::kbe::try_create("strategy=trace:8,trace=1", heap, err, sizeof(err));
+  ASSERT_NE(s, nullptr) << err;
+  EXPECT_STREQ(s->strategy_name(), "trace:8");
   delete s;
 }
 
@@ -171,6 +187,11 @@ class KbeTest : public ::testing::Test {
   }
 
   static alaska::Mapping *mapping(void *h) { return alaska::Mapping::from_handle(h); }
+
+  // A translation: it comes to the service only if the HTE has a fault bit.
+  void touch(void *h) {
+    if (mapping(h)->should_software_fault()) fault(h);
+  }
 
   // Each live handle is invalid if and only if its cohort is not resident.
   void expect_consistent(void) {
@@ -623,6 +644,88 @@ TEST_F(KbeTest, EdgeLearnsFollowedPointers) {
   EXPECT_EQ(after.faults - before.faults, 1u);
   EXPECT_FALSE(mapping(live[1])->fault_pending());
   EXPECT_FALSE(mapping(live[2])->fault_pending());
+}
+
+
+TEST_F(KbeTest, TraceRefillsAndPolls) {
+  start("strategy=hid:4,trace=1,trace_queue=4,poll=8");
+  for (int i = 0; i < 16; i++) alloc();
+  // Each sampled, valid handle has the traced bit.
+  for (void *h : live) {
+    EXPECT_TRUE(mapping(h)->access_traced());
+    EXPECT_FALSE(mapping(h)->fault_pending());
+  }
+  // The first translation of live[0] misses the HTLB model; the second hits.
+  touch(live[0]);
+  touch(live[0]);
+  auto s = rt->kbe->stats();
+  EXPECT_EQ(s.trace_pushes, 1u);
+  EXPECT_EQ(s.trace_hits, 1u);
+  EXPECT_TRUE(mapping(live[0])->access_traced());
+  // Nine more refills: the 8th push polls a full queue of 4 (4 dropped).
+  for (int i = 1; i < 10; i++) touch(live[i]);
+  s = rt->kbe->stats();
+  EXPECT_EQ(s.trace_pushes, 10u);
+  EXPECT_EQ(s.trace_drops, 4u);
+  EXPECT_EQ(s.trace_polls, 1u);
+  EXPECT_EQ(s.trace_popped, 4u);
+  EXPECT_EQ(s.faults, 0u);
+}
+
+
+// The trace does not change the faults of a strategy that does not use it.
+TEST_F(KbeTest, TraceKeepsFaultsAndMeasure) {
+  alaska::kbe::Stats out[2];
+  const char *specs[2] = {"strategy=hid:4,budget_kb=1,measure=1",
+                          "strategy=hid:4,budget_kb=1,measure=1,trace=1,trace_queue=8,poll=4"};
+  for (int run = 0; run < 2; run++) {
+    start(specs[run]);
+    for (int i = 0; i < 256; i++) alloc();
+    for (int pass = 0; pass < 3; pass++)
+      for (int i = 0; i < 256; i += 3) touch(live[(i * 7 + pass) % 256]);
+    expect_consistent();
+    out[run] = rt->kbe->stats();
+    TearDown();
+    rt = nullptr;
+    live.clear();
+  }
+  EXPECT_GT(out[0].faults, 0u);
+  EXPECT_EQ(out[1].faults, out[0].faults);
+  EXPECT_EQ(out[1].fault_handles, out[0].fault_handles);
+  EXPECT_EQ(out[1].prefetch_handles, out[0].prefetch_handles);
+  EXPECT_EQ(out[1].used_handles, out[0].used_handles);
+  EXPECT_EQ(out[1].unused_handles, out[0].unused_handles);
+  EXPECT_GT(out[1].trace_polls, 0u);
+  EXPECT_EQ(out[0].trace_pushes, 0u);
+}
+
+
+TEST_F(KbeTest, TraceGroupsWindows) {
+  start("strategy=trace:4,budget_kb=1,trace=1,trace_queue=32,poll=8");
+  for (int i = 0; i < 256; i++) alloc();
+  // The last 64 are resident. Use 8 of them: one poll makes two cohorts of 4.
+  for (int i = 248; i < 256; i++) touch(live[i]);
+  ASSERT_EQ(rt->kbe->stats().trace_polls, 1u);
+  uint32_t a = rt->kbe->cohort_of(mapping(live[248]));
+  uint32_t b = rt->kbe->cohort_of(mapping(live[252]));
+  EXPECT_GE(a, alaska::kbe::dynamic_base);
+  EXPECT_NE(a, b);
+  for (int i = 248; i < 252; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), a);
+  for (int i = 252; i < 256; i++) EXPECT_EQ(rt->kbe->cohort_of(mapping(live[i])), b);
+  expect_consistent();
+
+  // Evict them with faults on old handles; then one fault brings a cohort back.
+  for (int i = 0; i < 248 && rt->kbe->is_resident(mapping(live[248])); i++) touch(live[i]);
+  ASSERT_TRUE(mapping(live[249])->fault_pending());
+  EXPECT_FALSE(mapping(live[249])->access_traced());
+  auto before = rt->kbe->stats();
+  touch(live[248]);
+  EXPECT_EQ(rt->kbe->stats().faults - before.faults, 1u);
+  for (int i = 249; i < 252; i++) {
+    EXPECT_FALSE(mapping(live[i])->fault_pending());
+    EXPECT_TRUE(mapping(live[i])->access_traced());  // sampled again
+  }
+  expect_consistent();
 }
 
 

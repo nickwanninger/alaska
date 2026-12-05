@@ -41,10 +41,23 @@
 // fault counts do not change. The Yukon HTLB does not read bit 60, so this
 // works only in the emulation.
 //
+// With trace=K, the service emulates the sampling trace of the hardware. A
+// handle is sampled (1 in K, by a hash of its HID) at allocation, and it keeps
+// the traced bit while it is valid, so each of its translations comes to the
+// service. A model of the HTLB cache (HtlbCache<8, 4>, as htlb_simple.scala)
+// decides which of them are refills: only a miss pushes the HID into the
+// trace queue, a ring of trace_queue entries that drops its oldest entry when
+// it is full. A fault on a sampled handle is a refill too. After each `poll`
+// pushes, the service pops the queue and gives the HIDs, oldest first, to the
+// strategy (on_trace). The model sees only the translations of sampled
+// handles, so with K > 1 it gets more hits than the hardware.
+//
 // The runtime makes a service if Configuration::kbe or ALASKA_KBE is set (see
 // Config::parse). At exit, rt/init.cpp writes the statistics to the file in
 // ALASKA_KBE_STATS, or to stderr.
 namespace alaska::kbe {
+
+  constexpr uint64_t max_trace_queue = 4096;
 
   struct Config {
     // The strategy spec "name:N", for example "hid:64" (Strategy.hpp).
@@ -53,9 +66,15 @@ namespace alaska::kbe {
     uint64_t budget_kb = 0;
     // Measure the use of prefetched handles (see above).
     bool measure = false;
+    // The sampling trace (see above). 0: off; K: trace 1 in K handles.
+    uint64_t trace = 0;
+    // Entries in the trace queue.
+    uint64_t trace_queue = 32;
+    // Pushes to the trace queue between polls.
+    uint64_t poll = 32;
 
-    // Parse "strategy=NAME:N,budget_kb=N,measure=0|1". Returns false on an error, with a
-    // message in `err`.
+    // Parse "strategy=NAME:N,budget_kb=N,measure=0|1,trace=K,trace_queue=Q,poll=P".
+    // Returns false on an error, with a message in `err`.
     bool parse(const char *spec, char *err, size_t errlen);
   };
 
@@ -84,6 +103,12 @@ namespace alaska::kbe {
     uint64_t used_bytes = 0;
     uint64_t unused_handles = 0;  // prefetched, then evicted or freed with no use
     uint64_t unused_bytes = 0;
+    // trace=K only.
+    uint64_t trace_hits = 0;    // translations of sampled handles that hit the HTLB model
+    uint64_t trace_pushes = 0;  // refills of sampled handles: pushes to the trace queue
+    uint64_t trace_drops = 0;   // entries dropped from a full queue before a poll
+    uint64_t trace_polls = 0;
+    uint64_t trace_popped = 0;  // entries given to the strategy
   };
 
   // The interface of the runtime to the service. ServiceImpl<Strategy> in
