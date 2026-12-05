@@ -33,7 +33,7 @@ namespace alaska {
     uint64_t heap_pages = 0;      // pages taken from the global heap
     uint64_t full_walks = 0;      // walks of the full list for remote frees
     uint64_t hole_bytes = 0;      // the bytes of all holes taken
-    uint64_t scanned_lines = 0;   // lines that find_hole examined
+    uint64_t scanned_words = 0;   // extra bitmap words that a hole search read
   };
   extern ImmixStats immix_stats;
 
@@ -47,19 +47,25 @@ namespace alaska {
 
   // An ImmixPage holds objects of all sizes below max_large_size. The page is
   // split into lines of line_size bytes. Each line has a count of the objects
-  // that overlap it, so a line is free when its count is 0. The owner thread
-  // bump allocates in a hole (a run of free lines) and finds the next hole by
-  // a scan of the counts. An object keeps its ObjectHeader. Its slot is the
-  // size rounded up to 16 plus the header, the same as the SizedPage stride
-  // below max_small_size, so the data is 8-aligned.
+  // that overlap it, so a line is free when its count is 0. A bitmap marks the
+  // free lines, and the owner thread finds a hole (a run of free lines) with a
+  // bit scan. The owner takes a hole, bump allocates in it, and returns it
+  // before it takes the next one. The lines of the hole that it holds are not
+  // in the bitmap; return_hole() puts back the lines that have no objects.
   //
-  // Only the owner thread changes the counts. A free from another thread goes
-  // to the remote list, and the owner applies it in drain_remote().
+  // An object keeps its ObjectHeader. Its slot is the size rounded up to 16
+  // plus the header, the same as the SizedPage stride below max_small_size,
+  // so the data is 8-aligned.
+  //
+  // Only the owner thread changes the counts and the bitmap. A free from
+  // another thread goes to the remote list, and the owner applies it in
+  // drain_remote().
   class ImmixPage final : public alaska::HeapPage {
    public:
     static constexpr size_t line_shift = 7;
     static constexpr size_t line_size = 1LU << line_shift;
     static constexpr size_t num_lines = alaska::page_size / line_size;
+    static constexpr size_t num_words = num_lines / 64;
 
     ImmixPage(void *backing_memory);
     ~ImmixPage(void) override;
@@ -70,23 +76,26 @@ namespace alaska {
     }
 
     // Count the lines that the slot [slot, slot + bytes) overlaps. The caller
-    // took the slot from a hole of this page.
+    // took the slot from the hole of this page.
     inline void add_object(char *slot, size_t bytes);
 
-    // Find the first hole at or after `from` that fits `bytes`. Returns a hole
-    // with a null cursor if no hole fits.
-    ImmixHole find_hole(char *from, size_t bytes);
+    // Take the first hole at or after `from` that fits `bytes`, and hold its
+    // lines until return_hole(). Returns a hole with a null cursor if no hole
+    // fits. The page holds at most one hole at a time.
+    ImmixHole take_hole(char *from, size_t bytes);
+    // Put the lines of the held hole that have no objects back in the bitmap.
+    void return_hole(void);
 
     // The start of the first line, where a scan of the whole page starts.
     char *first_line(void) const { return (char *)memory + line_size; }
 
-    // Make this the page that the owner allocates from, or stop that. An
-    // active page does not count free lines; deactivate() counts them again.
+    // Make this the page that the owner allocates from, or stop that.
+    // deactivate() returns the held hole.
     void activate(void) { m_active = true; }
     void deactivate(void);
     bool is_active(void) const { return m_active; }
 
-    // The number of free lines. Correct only while the page is not active.
+    // The number of free lines, not counting the lines of the held hole.
     size_t free_lines(void) const { return m_free_lines; }
 
     // Free the object at `ptr`. The caller owns this page. Returns the number
@@ -114,10 +123,19 @@ namespace alaska {
     inline size_t line_of(const char *p) const {
       return (size_t)(p - (char *)memory) >> line_shift;
     }
+    inline void set_free(size_t l) { m_free[l / 64] |= 1LU << (l % 64); }
+
+    // The first line at or after `l` whose free bit is `value`, or num_lines.
+    size_t next_line(size_t l, bool value) const;
 
     // Objects per line. A line overlaps at most line_size / 24 + 1 slots.
     uint8_t m_count[num_lines];
+    // Bit l is set when line l has no objects and is not in the held hole.
+    uint64_t m_free[num_words];
     size_t m_free_lines = 0;
+    // The lines [m_hole_lo, m_hole_hi) of the held hole.
+    uint32_t m_hole_lo = 0;
+    uint32_t m_hole_hi = 0;
     bool m_active = false;
     bool m_recyclable = false;
 

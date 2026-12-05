@@ -150,7 +150,8 @@ namespace alaska {
 
     // 1. The next hole of the active page.
     if (immix_active != nullptr) {
-      auto hole = immix_active->find_hole(immix_hole.limit, bytes);
+      immix_active->return_hole();
+      auto hole = immix_active->take_hole(immix_hole.limit, bytes);
       if (hole.cursor != nullptr) {
         immix_stats.active_holes++;
         immix_stats.hole_bytes += hole.limit - hole.cursor;
@@ -171,7 +172,7 @@ namespace alaska {
       while (!list_empty(&immix_recycle)) {
         auto *page = list_first_entry(&immix_recycle, ImmixPage, recycle_list);
         page->drain_remote();
-        auto hole = page->find_hole(page->first_line(), bytes);
+        auto hole = page->take_hole(page->first_line(), bytes);
         list_del_init(&page->recycle_list);
         page->set_recyclable(false);
         if (hole.cursor == nullptr) {
@@ -209,7 +210,7 @@ namespace alaska {
       immix_stats.heap_pages++;
       auto *page = runtime.heap.get_immixpage(this);
       page->drain_remote();
-      auto hole = page->find_hole(page->first_line(), bytes);
+      auto hole = page->take_hole(page->first_line(), bytes);
       if (hole.cursor == nullptr) {
         list_add(&page->recycle_list, &immix_full);
         continue;

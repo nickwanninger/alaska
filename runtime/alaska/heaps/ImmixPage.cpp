@@ -24,18 +24,20 @@ namespace alaska {
     auto &s = immix_stats;
     fprintf(stderr,
             "ALASKA_IMMIX refills=%lu active_holes=%lu recycled_pages=%lu recycle_misses=%lu "
-            "heap_pages=%lu full_walks=%lu hole_bytes=%lu scanned_lines=%lu\n",
+            "heap_pages=%lu full_walks=%lu hole_bytes=%lu scanned_words=%lu\n",
             s.refills, s.active_holes, s.recycled_pages, s.recycle_misses, s.heap_pages,
-            s.full_walks, s.hole_bytes, s.scanned_lines);
+            s.full_walks, s.hole_bytes, s.scanned_words);
   }
 
 
   ImmixPage::ImmixPage(void *backing_memory)
       : HeapPage(backing_memory) {
     memset(m_count, 0, sizeof(m_count));
+    memset(m_free, 0xff, sizeof(m_free));
     // Line 0 holds the HeapPageHeader. A count that never drops to 0 keeps
     // it out of every hole.
     m_count[0] = 1;
+    m_free[0] &= ~1LU;
     m_free_lines = num_lines - 1;
     recycle_list = LIST_HEAD_INIT(recycle_list);
   }
@@ -45,41 +47,60 @@ namespace alaska {
 
 
 
-  ImmixHole ImmixPage::find_hole(char *from, size_t bytes) {
-    size_t l = line_of(from);
+  size_t ImmixPage::next_line(size_t l, bool value) const {
+    if (l >= num_lines) return num_lines;
+
+    size_t w = l / 64;
+    uint64_t flip = value ? 0 : ~0LU;
+    uint64_t word = (m_free[w] ^ flip) & (~0LU << (l % 64));
+    while (word == 0) {
+      immix_stats.scanned_words++;
+      if (++w == num_words) return num_lines;
+      word = m_free[w] ^ flip;
+    }
+    return w * 64 + __builtin_ctzl(word);
+  }
+
+
+  ImmixHole ImmixPage::take_hole(char *from, size_t bytes) {
+    ALASKA_ASSERT(m_hole_lo == m_hole_hi, "ImmixPage holds a hole already");
     size_t lines_needed = (bytes + line_size - 1) >> line_shift;
 
-    while (l < num_lines) {
-      // Skip used lines.
-      while (l < num_lines && m_count[l] != 0) {
-        l++;
-      }
+    size_t l = line_of(from);
+    while (true) {
+      size_t start = next_line(l, true);
+      if (start == num_lines) return ImmixHole{};
+      l = next_line(start, false);
+      if (l - start < lines_needed) continue;
 
-      size_t start = l;
-      while (l < num_lines && m_count[l] == 0) {
-        l++;
+      // Hold the lines: clear their free bits.
+      for (size_t i = start; i < l; i++) {
+        m_free[i / 64] &= ~(1LU << (i % 64));
       }
+      m_free_lines -= l - start;
+      m_hole_lo = start;
+      m_hole_hi = l;
 
-      if (l - start >= lines_needed) {
-        immix_stats.scanned_lines += l - line_of(from);
-        char *base = (char *)memory;
-        return ImmixHole{base + (start << line_shift), base + (l << line_shift)};
+      char *base = (char *)memory;
+      return ImmixHole{base + (start << line_shift), base + (l << line_shift)};
+    }
+  }
+
+
+  void ImmixPage::return_hole(void) {
+    for (size_t l = m_hole_lo; l < m_hole_hi; l++) {
+      if (m_count[l] == 0) {
+        set_free(l);
+        m_free_lines++;
       }
     }
-
-    immix_stats.scanned_lines += num_lines - line_of(from);
-    return ImmixHole{};
+    m_hole_lo = m_hole_hi = 0;
   }
 
 
   void ImmixPage::deactivate(void) {
+    return_hole();
     m_active = false;
-
-    size_t free = 0;
-    for (size_t l = 0; l < num_lines; l++) {
-      free += m_count[l] == 0;
-    }
-    m_free_lines = free;
   }
 
 
@@ -93,11 +114,14 @@ namespace alaska {
     long freed = 0;
     for (size_t l = first; l <= last; l++) {
       ALASKA_ASSERT(m_count[l] != 0, "ImmixPage line count underflow");
-      freed += --m_count[l] == 0;
+      if (--m_count[l] != 0) continue;
+      // A line of the held hole goes back to the bitmap in return_hole().
+      if (l >= m_hole_lo && l < m_hole_hi) continue;
+      set_free(l);
+      freed++;
     }
 
-    // An active page counts its free lines in deactivate().
-    if (!m_active) m_free_lines += freed;
+    m_free_lines += freed;
     return freed;
   }
 
