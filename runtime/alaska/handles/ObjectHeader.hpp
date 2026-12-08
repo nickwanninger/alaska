@@ -34,6 +34,9 @@ namespace alaska {
           struct {
             bool localized : 1;  // A marker to quickly indicate if the object is localized
             bool marked : 1;
+            // The object is free, and handle_id is a mapping that the slot
+            // keeps for its next allocation (see SizedPage::retain_local).
+            bool freed : 1;
           };
           uint8_t __metadata : 8;  // don't use this manually. just here to ensure space
         };
@@ -61,7 +64,9 @@ namespace alaska {
     }
 
 
-    bool is_active(void) const { return handle_id != 0; }
+    bool is_active(void) const { return handle_id != 0 && !freed; }
+    // A free slot that keeps the mapping of its last object.
+    bool has_retained_mapping(void) const { return handle_id != 0 && freed; }
 
     alaska::Mapping *get_mapping(void) const { return alaska::Mapping::from_handle_id(handle_id); }
     // Passing null here means the object is not mapped.

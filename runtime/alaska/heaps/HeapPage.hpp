@@ -87,6 +87,18 @@ namespace alaska {
     virtual void* alloc(const Mapping& m, AlignedSize size) alaska_attr_malloc;
     virtual bool release_local(const Mapping& m, void* ptr) = 0;
     virtual bool release_remote(const Mapping& m, void* ptr) { return release_local(m, ptr); }
+    // Free `ptr` and keep `m` associated with the free slot, so that the next
+    // allocation of the slot reuses the mapping. Returns true if the page kept
+    // the mapping; the caller then must not release `m` to the handle table.
+    // The default releases the slot and keeps nothing.
+    virtual bool retain_local(const Mapping& m, void* ptr) {
+      release_local(m, ptr);
+      return false;
+    }
+    virtual bool retain_remote(const Mapping& m, void* ptr) {
+      release_remote(m, ptr);
+      return false;
+    }
     virtual bool should_localize_from(uint64_t current_epoch) const { return true; }
     inline bool contains(void* ptr) const;
     virtual float fragmentation(void) { return 0.0f; /*placeholder*/ }

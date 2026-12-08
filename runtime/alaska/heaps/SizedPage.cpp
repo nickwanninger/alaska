@@ -34,6 +34,8 @@ namespace alaska {
     bump_next = (void *)end;
 
     for (off_t o = end - real_size; o >= start; o -= real_size) {
+      // A fresh slot keeps no mapping.
+      ((SizePageBlock *)o)->header.header_data = 0;
       freelist.free_local((SizePageBlock *)o);
       extended_count++;
     }
@@ -73,6 +75,7 @@ namespace alaska {
     }
 
     auto &header = p->header;
+    drop_retained_mapping(&header);
     header.set_mapping(&m);
     // Store the rounded size (object_size), not the requested size.
     // This ensures ObjectIterator uses correct offsets when walking objects.
@@ -81,6 +84,28 @@ namespace alaska {
     return p->header.data();
   }
 
+
+
+  void SizedPage::drop_retained_mapping(ObjectHeader *h) {
+    if (not h->has_retained_mapping()) return;
+    alaska::Runtime::get().handle_table.put(h->get_mapping());
+    h->handle_id = 0;
+    h->freed = false;
+  }
+
+
+  long SizedPage::drop_retained_mappings(void) {
+    long count = 0;
+    size_t real_size = object_size + sizeof(ObjectHeader);
+    for (char *p = (char *)objects_start; p < (char *)bump_next; p += real_size) {
+      auto *h = (ObjectHeader *)p;
+      if (h->has_retained_mapping()) {
+        drop_retained_mapping(h);
+        count++;
+      }
+    }
+    return count;
+  }
 
 
   void SizedPage::set_size_class(int cls) {
@@ -203,6 +228,10 @@ namespace alaska {
 
     // The return value - how many objects this function has moved.
     long moved_objects = 0;
+
+    // Compaction writes objects over free slots. Release the mappings that
+    // free slots keep, so that no mapping is lost.
+    drop_retained_mappings();
 
     // The first step is to clear the free list so that we don't have any
     // corruption problems. Later we will update it to point at the end of

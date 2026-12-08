@@ -193,7 +193,24 @@ namespace alaska {
 
 
 
-  __attribute__((noinline)) void *ThreadCache::halloc_generic_empty_ht(size_t size) {
+  // The fast path of halloc found no free slot with a retained mapping, or
+  // no free mapping in the current handle slab.
+  __attribute__((noinline)) void *ThreadCache::halloc_slow(size_t size) {
+    if (size > 0 && size < alaska::max_large_size) {
+      SizedPage *sp = bins[alaska::size_to_class(size)].active;
+      // When the bump space of the active page is used up, the remote free
+      // list is next. Its slots can keep the mappings of their last objects.
+      if (sp != nullptr && sp->num_free_in_bump_allocator() == 0) {
+        auto &spfl = sp->get_freelist();
+        spfl.swap();
+        auto *d = spfl.peek();
+        if (d != nullptr && d->header.has_retained_mapping()) {
+          spfl.pop_unchecked(d);
+          d->header.freed = false;
+          return alaska::Mapping::handle_from_hid(d->header.handle_id);
+        }
+      }
+    }
     return halloc_generic(size, *new_mapping_generic());
   }
 
@@ -251,49 +268,47 @@ namespace alaska {
       return runtime.huge_allocator.alloc(size);
     }
 
-
-
-    // Allocate a mapping. This *must* succeed (it is an error to return null).
-    // auto *mapping = new_mapping();
-    auto slab = this->current_slab;
-    auto &htfl = slab->get_freelist();
-    auto *mp = TC_ALIGNED(htfl.peek());
-    if (unlikely(mp == nullptr)) {
-      return halloc_generic_empty_ht(size);
-    }
-
-
-    htfl.pop_unchecked(mp);
-    auto *mapping = (alaska::Mapping *)mp;
-    alaska::SizedPage *sp = bins[alaska::size_to_class(size)].active;
+    int cls = alaska::size_to_class(size);
+    alaska::SizedPage *sp = bins[cls].active;
 
     // The sized page must not be null.
-    if (sp == nullptr) {
-      return halloc_generic(size, *mapping);
+    if (unlikely(sp == nullptr)) {
+      return halloc_slow(size);
     }
 
-
-    // Grab the free list.
+    // Peek at the sized page free list.
     auto &spfl = sp->get_freelist();
-    // Peek at the handle table and size page free lists.
     auto *d = TC_ALIGNED(spfl.peek());
-
-    if (d == nullptr) {
-      return halloc_generic(size, *mapping);
+    if (unlikely(d == nullptr)) {
+      return halloc_slow(size);
     }
+
+    auto *header = &d->header;
+
+    // The slot keeps the mapping of its last object, and the mapping points
+    // to the slot. Reuse both without access to the handle table.
+    if (likely(header->has_retained_mapping())) {
+      spfl.pop_unchecked(d);
+      header->freed = false;
+      return alaska::Mapping::handle_from_hid(header->handle_id);
+    }
+
+    // Allocate a mapping. This *must* succeed (it is an error to return null).
+    auto &htfl = this->current_slab->get_freelist();
+    auto *mp = TC_ALIGNED(htfl.peek());
+    if (unlikely(mp == nullptr)) {
+      return halloc_slow(size);
+    }
+    htfl.pop_unchecked(mp);
+    auto *mapping = (alaska::Mapping *)mp;
+
     // Pop the free list and use that slot for our allocation.
     spfl.pop_unchecked(d);
-    // Setup the handle table mapping.
-    auto *header = &d->header;
     // Store the rounded size (from size class), not the requested size.
     // This ensures ObjectIterator uses correct offsets when walking objects.
-    int cls = alaska::size_to_class(size);
     size_t rounded_size = alaska::class_to_size(cls);
     header->reset(*mapping, rounded_size);
     mapping->set_pointer(header->data());
-
-    // // Start off tracing the object in the trace queue.
-    // mapping->set_access_traced(true);
 
     // Encode and return the handle
     return mapping->to_handle(0);
@@ -352,14 +367,13 @@ namespace alaska {
       return;
     }
 
-    auto *handle_slab = FTR_EXPR("GetSlab", this->runtime.handle_table.get_slab(m));
     if (unlikely(m->is_swapped_out())) {
       auto *swap = runtime.get_swap_space();
       if (swap != nullptr) {
         swap->discard(m);
       }
       FTR_SCOPE("HandleSlabFree");
-      handle_slab->free(m);
+      this->runtime.handle_table.get_slab(m)->free(m);
       return;
     }
 
@@ -369,19 +383,31 @@ namespace alaska {
     auto *heap_page = FTR_EXPR("GetPage", alaska::Heap::get_page(ptr));
     bool heap_owned = FTR_EXPR("ChkOwner", heap_page->is_owned_by(this));
 
-    // Now the slow path.
+    // A mapping with no metadata bits (pinned, traced, fault pending) can
+    // stay with the free slot, which then keeps it for its next allocation.
+    bool retained = false;
+    bool clean = m->get_raw_value() == (uint64_t)ptr;
     if (likely(heap_owned)) {
       FTR_SCOPE("LocalFree");
-      heap_page->release_local(*m, ptr);
+      if (likely(clean)) {
+        retained = heap_page->retain_local(*m, ptr);
+      } else {
+        heap_page->release_local(*m, ptr);
+      }
     } else {
       FTR_SCOPE("RemoteFree");
-      heap_page->release_remote(*m, ptr);
+      if (likely(clean)) {
+        retained = heap_page->retain_remote(*m, ptr);
+      } else {
+        heap_page->release_remote(*m, ptr);
+      }
     }
+    if (likely(retained)) return;
 
     // Return the handle to the slab using thread-safe atomic operations.
     // This works correctly even if freed from a different thread than allocation.
     FTR_SCOPE("HandleSlabFree");
-    handle_slab->free(m);
+    this->runtime.handle_table.get_slab(m)->free(m);
     return;
   }
 
@@ -452,6 +478,7 @@ namespace alaska {
 
 
         auto *header = &d->header;
+        sp->drop_retained_mapping(header);
         header->set_mapping(mapping);
         // Store the rounded size (from size class), not the requested size.
         // This ensures ObjectIterator uses correct offsets when walking objects.

@@ -85,6 +85,96 @@ TEST_F(ThreadCacheTest, HallocFreeHallocRemote) {
 
 
 
+// A local free keeps the mapping with the slot, so the next allocation of
+// the size class returns the same handle and the same backing memory.
+TEST_F(ThreadCacheTest, HfreeHallocReusesHandle) {
+  void *h1 = t1->halloc(16);
+  void *p1 = alaska::Mapping::translate(h1);
+  t1->hfree(h1);
+
+  auto *header = alaska::ObjectHeader::from(p1);
+  ASSERT_TRUE(header->has_retained_mapping());
+  ASSERT_FALSE(header->is_active());
+
+  void *h2 = t1->halloc(16);
+  ASSERT_EQ(h1, h2);
+  ASSERT_EQ(p1, alaska::Mapping::translate(h2));
+  ASSERT_TRUE(header->is_active());
+}
+
+
+// A slot that keeps a mapping gives it back to the handle table when it
+// is released by drop_retained_mappings.
+TEST_F(ThreadCacheTest, DropRetainedMappings) {
+  void *h1 = t1->halloc(16);
+  void *p1 = alaska::Mapping::translate(h1);
+  t1->hfree(h1);
+
+  auto *page = static_cast<alaska::SizedPage *>(alaska::Heap::get_page(p1));
+  ASSERT_EQ(page->drop_retained_mappings(), 1);
+  ASSERT_EQ(page->drop_retained_mappings(), 0);
+  ASSERT_FALSE(alaska::ObjectHeader::from(p1)->has_retained_mapping());
+
+  // The slot has no mapping now. The allocation takes one from the handle
+  // table: the released mapping is at the head of its free list.
+  void *h2 = t1->halloc(16);
+  ASSERT_EQ(p1, alaska::Mapping::translate(h2));
+  ASSERT_EQ(h1, h2);
+}
+
+
+// malloc() on a slot that keeps a mapping releases the mapping to the
+// handle table, so no mapping is lost.
+TEST_F(ThreadCacheTest, MallocReleasesRetainedMapping) {
+  void *h1 = t1->halloc(16);
+  void *p1 = alaska::Mapping::translate(h1);
+  t1->hfree(h1);
+
+  void *p2 = t1->malloc(16);
+  ASSERT_EQ(p1, p2);
+  ASSERT_FALSE(alaska::ObjectHeader::from(p2)->has_retained_mapping());
+
+  void *h3 = t1->halloc(16);
+  ASSERT_EQ(h1, h3);
+  ASSERT_NE(p1, alaska::Mapping::translate(h3));
+  t1->free(p2);
+}
+
+
+// A mapping with a metadata bit does not stay with the slot.
+TEST_F(ThreadCacheTest, PinnedMappingIsNotRetained) {
+  void *h1 = t1->halloc(16);
+  void *p1 = alaska::Mapping::translate(h1);
+  alaska::Mapping::from_handle(h1)->set_pinned(true);
+  t1->hfree(h1);
+  ASSERT_FALSE(alaska::ObjectHeader::from(p1)->has_retained_mapping());
+}
+
+
+// Allocations after a remote free reuse the retained mappings once the
+// owner swaps in the remote free list.
+TEST_F(ThreadCacheTest, RemoteFreeRetainsMapping) {
+  void *h1 = t1->halloc(16);
+  void *p1 = alaska::Mapping::translate(h1);
+  t2->hfree(h1);
+  ASSERT_TRUE(alaska::ObjectHeader::from(p1)->has_retained_mapping());
+
+  bool found = false;
+  std::vector<void *> handles;
+  for (int i = 0; i < 100000 && !found; i++) {
+    void *h = t1->halloc(16);
+    handles.push_back(h);
+    if (h == h1) {
+      found = true;
+      ASSERT_EQ(p1, alaska::Mapping::translate(h));
+    }
+  }
+  ASSERT_TRUE(found);
+  for (void *h : handles) t1->hfree(h);
+}
+
+
+
 // Test that the thread cache can allocate 1M objects
 TEST_F(ThreadCacheTest, Halloc1M) {
   size_t size = 64;

@@ -30,6 +30,8 @@ namespace alaska {
     void *alloc(const alaska::Mapping &m, alaska::AlignedSize size) override alaska_attr_malloc;
     bool release_local(const alaska::Mapping &m, void *ptr) override;
     bool release_remote(const alaska::Mapping &m, void *ptr) override;
+    bool retain_local(const alaska::Mapping &m, void *ptr) override;
+    bool retain_remote(const alaska::Mapping &m, void *ptr) override;
     size_t committed_bytes(void) override { return committed(); }
 
     void set_size_class(int cls);
@@ -39,6 +41,11 @@ namespace alaska {
 
     // Compact the page.
     long compact(void);
+    // Release the mappings that free slots keep to the handle table. Returns
+    // the number of mappings released. Only the owner thread can call this.
+    long drop_retained_mappings(void);
+    // Release the mapping that the free slot `h` keeps, if any.
+    void drop_retained_mapping(ObjectHeader *h);
     // Run through the page and validate as much info as possible w/ asserts.
     void validate(void);
 
@@ -100,7 +107,17 @@ namespace alaska {
       h->handle_id = 0;
     }
 
-    inline bool is_allocated(ObjectHeader *h) { return h->handle_id != 0; }
+    inline void retain_local(ObjectHeader *h) {
+      h->freed = true;
+      freelist.free_local(h);
+    }
+
+    inline void retain_remote(ObjectHeader *h) {
+      h->freed = true;
+      freelist.free_remote(h);
+    }
+
+    inline bool is_allocated(ObjectHeader *h) { return h->is_active(); }
 
     // An internal-ish number which represents the extent of objects
     // which have been bump allocated in this allocator so far.
@@ -143,6 +160,18 @@ namespace alaska {
   inline bool SizedPage::release_remote(const alaska::Mapping &m, void *ptr) {
     auto header = alaska::ObjectHeader::from(ptr);
     release_remote(header);
+    return true;
+  }
+
+
+  inline bool SizedPage::retain_local(const alaska::Mapping &m, void *ptr) {
+    retain_local(alaska::ObjectHeader::from(ptr));
+    return true;
+  }
+
+
+  inline bool SizedPage::retain_remote(const alaska::Mapping &m, void *ptr) {
+    retain_remote(alaska::ObjectHeader::from(ptr));
     return true;
   }
 
