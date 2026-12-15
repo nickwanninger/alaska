@@ -41,15 +41,15 @@ static struct {
   uint64_t count;
   uint64_t instructions;
 } inst_counts[] = {
-    [INSTCOUNT_MALLOC] = {"malloc", 0, 0},   [INSTCOUNT_CALLOC] = {"calloc", 0, 0},
-    [INSTCOUNT_FREE] = {"free", 0, 0},       [INSTCOUNT_REALLOC] = {"realloc", 0, 0},
-    [INSTCOUNT_GETSIZE] = {"getsize", 0, 0},
+    // In the order of the INSTCOUNT_* indexes.
+    {"malloc", 0, 0}, {"calloc", 0, 0}, {"free", 0, 0}, {"realloc", 0, 0}, {"getsize", 0, 0},
 };
 
 
 // #define INSTRUCTION_TRACKER(x) InstructionTracker inst_tracker(x)
 #define INSTRUCTION_TRACKER(x)
 
+#if defined(__riscv)
 static inline uint64_t read_instret() {
   uint64_t instret;
   asm volatile("rdinstret %0" : "=r"(instret));
@@ -61,6 +61,14 @@ static inline uint64_t read_cycles() {
   asm volatile("rdcycle %0" : "=r"(cycles));
   return cycles;
 }
+#elif defined(__x86_64__)
+// x86 has no user-mode instruction counter, so the ROI instruction count is 0.
+static inline uint64_t read_instret() { return 0; }
+
+static inline uint64_t read_cycles() { return __builtin_ia32_rdtsc(); }
+#else
+#error "yukon/shared.h supports RISC-V and x86-64"
+#endif
 
 
 
