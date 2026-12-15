@@ -711,10 +711,13 @@ namespace alaska {
 
   // --- Stub Allocation functions (pointer-based, not handle-based) --- //
 
-  void *stub_malloc(size_t size) noexcept { return ThreadCache::current()->malloc(size); }
+  // As in glibc, an allocation of 0 bytes returns a unique pointer, not NULL.
+  void *stub_malloc(size_t size) noexcept {
+    return ThreadCache::current()->malloc(size == 0 ? 1 : size);
+  }
 
   void *stub_calloc(size_t nmemb, size_t size) noexcept {
-    void *handle = ThreadCache::current()->malloc(nmemb * size);
+    void *handle = ThreadCache::current()->malloc(nmemb * size == 0 ? 1 : nmemb * size);
     if (handle != nullptr) {
       memset(alaska::Mapping::translate(handle), 0, nmemb * size);
     }
