@@ -45,8 +45,9 @@ alaska_switch(ALASKA_TRACING           OFF)
 # The barrier thread writes faults.csv in the working directory.
 alaska_switch(ALASKA_FAULT_LOG         OFF)
 # How Mapping::invalidate() invalidates the HTLB entry on yukon: 0 = write
-# CSR 0xc4, 1 = control store and fence, 2 = control store only, 3 = none.
-alaska_option(ALASKA_YUKON_INVAL 0)
+# CSR 0xc4 (only older hardware has it), 1 = control store and fence,
+# 2 = control store only, 3 = none.
+alaska_option(ALASKA_YUKON_INVAL 1)
 
 alaska_option(ALASKA_SIZE_BITS 32)
 alaska_option(CMAKE_BUILD_TYPE Release)
