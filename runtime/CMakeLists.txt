@@ -118,7 +118,7 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
   message(STATUS "UNWIND: ${LIBUNWIND_LIBRARIES}")
 
   set(ALASKA_RT_SOURCES
-    rt/init.cpp
+    rt/runtime.cpp
     rt/halloc.cpp
     rt/compat.c
     rt/barrier.cpp

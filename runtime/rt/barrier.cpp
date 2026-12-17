@@ -23,7 +23,7 @@
 #include <alaska/util/utils.h>
 #include <alaska/alaska.hpp>
 #include <rt/barrier.hpp>
-#include <alaska/core/Runtime.hpp>
+#include <rt/Allocator.hpp>
 #include <alaska/core/ThreadRegistry.hpp>
 
 #include <ck/lock.h>
@@ -235,8 +235,6 @@ void alaska::barrier::get_pinned_handles(bool pin) {
   unw_init_local(&cursor, &uc);
 
 
-  auto& rt = alaska::Runtime::get();
-
   dump_lock.lock();
   while (1) {
     int res = unw_step(&cursor);
@@ -262,7 +260,7 @@ void alaska::barrier::get_pinned_handles(bool pin) {
       void** localSet = (void**)(reg + psi.offset);
       for (uint32_t i = 0; i < psi.count; i++) {
         void* p = localSet[i];
-        if (rt.is_valid_handle(p)) {
+        if (alaska::RuntimeAllocator::isLiveHandle(p)) {
           auto* m = alaska::Mapping::from_handle(p);
           m->set_pinned(pin);
         }
