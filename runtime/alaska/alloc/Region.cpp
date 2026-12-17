@@ -11,7 +11,6 @@
 
 #include <alaska/alloc/Region.hpp>
 
-#include <errno.h>
 #include <pthread.h>
 #include <sys/mman.h>
 
@@ -25,13 +24,22 @@ namespace alaska::alloc {
   static constexpr uintptr_t wordBits = 64;
 
   // One bit per slab in the encodable range. Only reserveSlab and releaseSlab write it, under
-  // slabLock. Readers use acquire loads, so a set bit means the slab memory is mapped.
+  // slabLock. Readers use acquire loads.
   static uint64_t reservedSlabs[slabCount / wordBits];
   static pthread_mutex_t slabLock = PTHREAD_MUTEX_INITIALIZER;
 
-  // The first slab index that a reservation tries. Earlier indices are reserved or are occupied
-  // by other mappings.
+  // The first slab index that a reservation tries. Every earlier index is reserved.
   static uintptr_t nextSlab = 0;
+
+  // True after the whole slab range is mapped. Slabs then need no system call: demand paging
+  // supplies their memory.
+  static bool rangeMapped = false;
+
+
+  static bool isSlabBitSet(uintptr_t index) {
+    uint64_t word = __atomic_load_n(&reservedSlabs[index / wordBits], __ATOMIC_ACQUIRE);
+    return (word >> (index % wordBits)) & 1;
+  }
 
 
   static void setSlabBit(uintptr_t index, bool reserved) {
@@ -46,42 +54,41 @@ namespace alaska::alloc {
   }
 
 
-  enum class SlabMap { Mapped, Occupied, Failed };
-
-
-  // Map the slab at `index`. Occupied means that another mapping uses some of the address range.
-  static SlabMap mapSlab(uintptr_t index) {
-    auto *address = reinterpret_cast<void *>(slabBase + index * slabBytes);
-    void *memory = mmap(address, slabBytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  // Map the whole slab range once, without committing memory. Returns false if another mapping
+  // already uses part of the range.
+  static bool mapRange() {
+    auto *address = reinterpret_cast<void *>(slabBase);
+    uintptr_t length = slabLimit - slabBase;
+    void *memory = mmap(address, length, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (memory == address) {
-      return SlabMap::Mapped;
-    }
-    if (memory == MAP_FAILED) {
-      return errno == EEXIST ? SlabMap::Occupied : SlabMap::Failed;
+      return true;
     }
 
     // Kernels older than 4.17 treat MAP_FIXED_NOREPLACE as a hint and can map elsewhere.
-    munmap(memory, slabBytes);
-    return SlabMap::Occupied;
+    if (memory != MAP_FAILED) {
+      munmap(memory, length);
+    }
+    return false;
   }
 
 
   void *reserveSlab() {
     pthread_mutex_lock(&slabLock);
 
-    void *slab = nullptr;
-    for (uintptr_t index = nextSlab; index < slabCount; index++) {
-      SlabMap result = mapSlab(index);
-      if (result == SlabMap::Failed) {
-        break;
-      }
+    if (!rangeMapped) {
+      rangeMapped = mapRange();
+    }
 
-      if (result == SlabMap::Mapped) {
-        setSlabBit(index, true);
-        nextSlab = index + 1;
-        slab = reinterpret_cast<void *>(slabBase + index * slabBytes);
-        break;
+    void *slab = nullptr;
+    if (rangeMapped) {
+      while (nextSlab < slabCount && isSlabBitSet(nextSlab)) {
+        nextSlab++;
+      }
+      if (nextSlab < slabCount) {
+        setSlabBit(nextSlab, true);
+        slab = reinterpret_cast<void *>(slabBase + nextSlab * slabBytes);
+        nextSlab++;
       }
     }
 
@@ -93,9 +100,11 @@ namespace alaska::alloc {
   void releaseSlab(void *slab) {
     uintptr_t index = (reinterpret_cast<uintptr_t>(slab) - slabBase) / slabBytes;
 
+    // Give the memory back but keep the range mapped. The next touch reads zero.
+    madvise(slab, slabBytes, MADV_DONTNEED);
+
     pthread_mutex_lock(&slabLock);
     setSlabBit(index, false);
-    munmap(slab, slabBytes);
     if (index < nextSlab) {
       nextSlab = index;
     }
@@ -107,10 +116,7 @@ namespace alaska::alloc {
     if (address < slabBase || address >= slabLimit) {
       return false;
     }
-
-    uintptr_t index = (address - slabBase) / slabBytes;
-    uint64_t word = __atomic_load_n(&reservedSlabs[index / wordBits], __ATOMIC_ACQUIRE);
-    return (word >> (index % wordBits)) & 1;
+    return isSlabBitSet((address - slabBase) / slabBytes);
   }
 
 

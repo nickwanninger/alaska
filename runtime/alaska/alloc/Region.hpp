@@ -38,10 +38,12 @@ namespace alaska::alloc {
   }
 
 
-  // Reserve one zeroed slab in the encodable range. Returns null when the range is full.
+  // Reserve one zeroed slab in the encodable range. The first call maps the whole range without
+  // committing memory. Returns null when the range is full or another mapping uses part of it.
   void *reserveSlab();
 
-  // Give a slab back to the system. No mapping in it may be live.
+  // Give a slab's memory back to the system. The range stays mapped. No mapping in the slab may
+  // be live.
   void releaseSlab(void *slab);
 
   // True if `address` is inside a slab that reserveSlab returned and releaseSlab did not free.

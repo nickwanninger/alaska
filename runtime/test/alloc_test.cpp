@@ -29,8 +29,7 @@ static void *dataOf(void *handle) { return alaska::Mapping::translate(handle); }
 // Thread cache
 //=========================
 
-// Each test owns its caches and releases their storage. The old Runtime tests in this binary
-// map the handle table at the same base with MAP_FIXED, so no slab may outlive a test.
+// Each test owns its caches and releases their storage.
 class AllocCacheTest : public ::testing::Test {
  public:
   void TearDown() override {
