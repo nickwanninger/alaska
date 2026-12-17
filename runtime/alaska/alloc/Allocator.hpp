@@ -12,30 +12,31 @@
 #pragma once
 
 #include <alaska/alaska.hpp>
-#include <alaska/alloc/CachePool.hpp>
 #include <errno.h>
 #include <string.h>
 
 namespace alaska::alloc {
 
   // The allocation interface of a runtime. A request that `Cache` can hold gets a handle from
-  // the calling thread's cache. Any other request goes to `Large`, which returns raw pointers.
-  // Every function also accepts a raw pointer from `Large` or from code that Alaska did not
-  // compile.
+  // the calling thread's cache, which the cache's owner policy provides. Any other request goes
+  // to `Large`, which returns raw pointers. Every function also accepts a raw pointer from
+  // `Large` or from code that Alaska did not compile.
   template <class Cache, class Large>
   struct Allocator {
-    using Pool = CachePool<Cache>;
+    // The calling thread's cache.
+    ALASKA_INLINE static Cache &local() { return Cache::OwnerPolicy::template local<Cache>(); }
 
     // True if `pointer` is a live handle from this allocator. The handle may carry an offset.
     static bool isLiveHandle(void *pointer) { return Cache::HandlePolicy::isLive(pointer); }
 
 
-    static void *halloc(size_t size) {
-      void *result = Cache::fits(size) ? Pool::current().alloc(size) : Large::alloc(size);
-      if (!result) [[unlikely]] {
-        errno = ENOMEM;
+    // Returns null and sets errno to ENOMEM if the system is out of memory.
+    ALASKA_INLINE static void *halloc(size_t size) {
+      if (!Cache::fits(size)) [[unlikely]] {
+        return Large::alloc(size);
       }
-      return result;
+
+      return local().alloc(size);
     }
 
 
@@ -92,16 +93,16 @@ namespace alaska::alloc {
     }
 
 
-    static void hfree(void *pointer) {
-      if (!alaska::Mapping::is_handle_slow(pointer)) {
-        Large::free(pointer);
-        return;
+    ALASKA_INLINE static void hfree(void *pointer) {
+      if (!alaska::Mapping::is_handle_slow(pointer)) [[unlikely]] {
+        return Large::free(pointer);
       }
-      Pool::current().free(pointer);
+
+      local().free(pointer);
     }
 
 
-    static size_t usableSize(void *pointer) {
+    ALASKA_INLINE static size_t usableSize(void *pointer) {
       if (!alaska::Mapping::is_handle_slow(pointer)) {
         return Large::usableSize(pointer);
       }

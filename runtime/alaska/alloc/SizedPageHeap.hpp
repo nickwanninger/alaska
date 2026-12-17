@@ -29,7 +29,7 @@ namespace alaska::alloc {
     static SizedPage *of(const void *data) { return regionOf<SizedPage, pageBytes>(data); }
 
     // The slot stride: the class size, the header, and padding to keep 16-byte alignment.
-    static uintptr_t stride(uint32_t cls) { return (cls + 2) * 16; }
+    static uintptr_t stride(size_t cls) { return (cls + 2) * 16; }
 
     bool supply() { return FreeList::supply(uintptr_t(this) + pageBytes, stride(sizeClass)); }
   };
@@ -51,9 +51,9 @@ namespace alaska::alloc {
     static bool fits(size_t size) { return size != 0 && size < maxSize; }
 
     // Call only with a size that fits.
-    static uint32_t sizeClass(size_t size) { return (size - 1) / 16; }
+    static size_t sizeClass(size_t size) { return (size - 1) / 16; }
 
-    static size_t classSize(uint32_t cls) { return (cls + 1) * 16; }
+    static size_t classSize(size_t cls) { return (cls + 1) * 16; }
 
     // The usable size of the object at `data`.
     static size_t usableSize(const void *data) { return classSize(SizedPage::of(data)->sizeClass); }
@@ -66,7 +66,7 @@ namespace alaska::alloc {
 
       // Take a slot from the active page of `cls` and record `mapping` in its header. Returns
       // the object address, or null if the active page is empty.
-      void *tryAllocate(uint32_t cls, MappingSlot *mapping) {
+      ALASKA_INLINE void *tryAllocate(size_t cls, MappingSlot *mapping) {
         auto *page = active[cls];
         if (!page) {
           return nullptr;
@@ -76,7 +76,7 @@ namespace alaska::alloc {
 
       // Make a page of `cls` with free slots active and allocate from it. Returns null if no
       // page can be reserved.
-      [[gnu::noinline]] void *refill(uint32_t cls, MappingSlot *mapping) {
+      [[gnu::noinline]] void *refill(size_t cls, MappingSlot *mapping) {
         auto *page = active[cls];
         if (page && page->supply()) {
           return claim(page->take(), mapping);
@@ -104,7 +104,7 @@ namespace alaska::alloc {
 
       // Free the object at `data` if its page is the active page of its class. Returns false
       // otherwise, and the caller must call releaseRemote.
-      bool tryRelease(void *data) {
+      ALASKA_INLINE bool tryRelease(void *data) {
         auto *page = SizedPage::of(data);
         if (active[page->sizeClass] != page) {
           return false;
@@ -130,7 +130,7 @@ namespace alaska::alloc {
       }
 
      private:
-      static void *claim(Slot *slot, MappingSlot *mapping) {
+      ALASKA_INLINE static void *claim(Slot *slot, MappingSlot *mapping) {
         if (!slot) {
           return nullptr;
         }

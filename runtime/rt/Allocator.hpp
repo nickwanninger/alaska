@@ -21,7 +21,8 @@ namespace alaska {
 
   // The policies of the compiler runtime. Change them here to build the runtime with another
   // allocator design.
-  using RuntimeCache = alloc::ThreadCache<alloc::SlabHandles, alloc::SizedPageHeap>;
+  using RuntimeCache =
+      alloc::ThreadCache<alloc::SlabHandles, alloc::SizedPageHeap, alloc::ThreadOwner>;
   using RuntimeAllocator = alloc::Allocator<RuntimeCache, alloc::SystemHeap>;
 
 }  // namespace alaska

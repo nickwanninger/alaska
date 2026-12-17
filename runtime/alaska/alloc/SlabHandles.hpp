@@ -53,7 +53,7 @@ namespace alaska::alloc {
       Slab *owned{};
 
       // Pop a mapping from the active slab. Returns null if the active slab is empty.
-      MappingSlot *tryAcquire() { return active ? active->take() : nullptr; }
+      ALASKA_INLINE MappingSlot *tryAcquire() { return active ? active->take() : nullptr; }
 
       // Make a slab with free mappings active and pop one. Returns null if no slab can be
       // reserved.
@@ -82,7 +82,7 @@ namespace alaska::alloc {
       }
 
       // Return a mapping that this cache or another cache took.
-      void release(MappingSlot *slot) {
+      ALASKA_INLINE void release(MappingSlot *slot) {
         auto *slab = Slab::of(slot);
         if (slab == active) [[likely]] {
           slab->put(slot);

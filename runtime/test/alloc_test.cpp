@@ -17,7 +17,8 @@
 using namespace alaska::alloc;
 
 using Cache = ThreadCache<SlabHandles, SizedPageHeap>;
-using TestAllocator = Allocator<Cache, SystemHeap>;
+using ThreadBoundCache = ThreadCache<SlabHandles, SizedPageHeap, ThreadOwner>;
+using TestAllocator = Allocator<ThreadBoundCache, SystemHeap>;
 
 
 static void *dataOf(void *handle) { return alaska::Mapping::translate(handle); }
@@ -210,7 +211,7 @@ TEST_F(AllocCacheTest, ConcurrentRemoteFrees) {
 // Allocator front end
 //=========================
 
-// These tests use the per-thread pool, which keeps its caches for the life of the process.
+// These tests use the per-thread caches, which keep their storage for the life of the process.
 TEST(AllocatorTest, SizeRouting) {
   void *small = TestAllocator::halloc(SizedPageHeap::maxSize - 1);
   void *large = TestAllocator::halloc(SizedPageHeap::maxSize);
@@ -281,22 +282,36 @@ TEST(AllocatorTest, ReallocCopiesAcrossClassesAndHeaps) {
 }
 
 
-// A thread that exits gives its cache to the idle list, and the next new thread adopts it.
+// A new thread's cache is zero until its first allocation attaches it.
+TEST(AllocatorTest, NewThreadCacheIsZero) {
+  std::thread([&] {
+    auto &cache = TestAllocator::local();
+    EXPECT_EQ(cache.handles.active, nullptr);
+
+    void *handle = TestAllocator::halloc(48);
+    EXPECT_NE(cache.handles.active, nullptr);
+    TestAllocator::hfree(handle);
+  }).join();
+}
+
+
+// A thread that exits gives its cache state to the idle list, and the next thread that
+// allocates takes it over.
 TEST(AllocatorTest, ExitedThreadCacheIsAdopted) {
-  Cache *first = nullptr;
+  Slab *slab = nullptr;
   void *survivor = nullptr;
   std::thread([&] {
-    first = &CachePool<Cache>::current();
     survivor = TestAllocator::halloc(48);
+    slab = TestAllocator::local().handles.active;
   }).join();
 
-  Cache *second = nullptr;
   std::thread([&] {
-    second = &CachePool<Cache>::current();
+    void *handle = TestAllocator::halloc(48);
+    EXPECT_EQ(TestAllocator::local().handles.active, slab);
     EXPECT_TRUE(SlabHandles::isLive(survivor));
     TestAllocator::hfree(survivor);
+    TestAllocator::hfree(handle);
   }).join();
 
-  EXPECT_EQ(first, second);
   EXPECT_FALSE(SlabHandles::isLive(survivor));
 }

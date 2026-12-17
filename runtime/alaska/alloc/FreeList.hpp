@@ -89,7 +89,7 @@ namespace alaska::alloc {
     }
 
     // Pop one item from `available`. Only the owner calls this. Returns null if it is empty.
-    Item *take() {
+    ALASKA_INLINE Item *take() {
       auto *item = available;
       if (item) {
         available = item->next;
@@ -98,7 +98,7 @@ namespace alaska::alloc {
     }
 
     // Push one item onto `available`. Only the owner calls this.
-    void put(Item *item) {
+    ALASKA_INLINE void put(Item *item) {
       item->next = available;
       available = item;
     }
