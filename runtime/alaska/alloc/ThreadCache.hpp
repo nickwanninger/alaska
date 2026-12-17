@@ -30,7 +30,7 @@ namespace alaska::alloc {
   // Objects must provide:
   //   static bool fits(size_t), static size_t sizeClass(size_t), static size_t classSize(...),
   //   static size_t usableSize(const void *data);
-  //   Local::tryAllocate, Local::refill, Local::tryRelease, Local::releaseRemote,
+  //   Local::tryAllocate, Local::refill, Local::tryRelease, Local::releaseSlow,
   //   Local::releaseStorage.
   //
   // A zero `Local` must hold no state, so a zero cache misses every fast path.
@@ -135,7 +135,7 @@ namespace alaska::alloc {
     // The object's page is not the active page of its class. The mapping stays taken until the
     // slot is back in its page.
     [[gnu::noinline]] void freeSlow(void *data, MappingSlot *mapping) {
-      Objects::Local::releaseRemote(data);
+      objects.releaseSlow(data);
       handles.release(mapping);
     }
   };

@@ -117,6 +117,42 @@ TEST_F(AllocCacheTest, GrowsAcrossSlabsAndPages) {
 }
 
 
+// A free by the owning cache into a page or slab that is not active uses the owner's local
+// list. A free by another cache uses the remote list.
+TEST_F(AllocCacheTest, OwnerFreesIntoInactiveRegionsAreLocal) {
+  constexpr size_t count = slabBytes / sizeof(MappingSlot) + 1;
+
+  std::vector<void *> handles;
+  for (size_t i = 0; i < count; i++) {
+    handles.push_back(a.alloc(32));
+  }
+
+  void *first = handles[0];
+  void *second = handles[1];
+  auto *page = SizedPage::of(dataOf(first));
+  auto *slab = Slab::of(MappingSlot::from(first));
+  ASSERT_NE(a.objects.active[SizedPageHeap::sizeClass(32)], page);
+  ASSERT_NE(a.handles.active, slab);
+
+  auto *firstSlot = static_cast<Slot *>(dataOf(first)) - 1;
+  a.free(first);
+  EXPECT_EQ(page->available, firstSlot);
+  EXPECT_EQ(page->returned, nullptr);
+  EXPECT_EQ(slab->available, MappingSlot::from(first));
+  EXPECT_EQ(slab->returned, nullptr);
+
+  auto *secondSlot = static_cast<Slot *>(dataOf(second)) - 1;
+  b.free(second);
+  EXPECT_EQ(page->available, firstSlot);
+  EXPECT_EQ(page->returned, secondSlot);
+  EXPECT_EQ(slab->returned, MappingSlot::from(second));
+
+  for (size_t i = 2; i < count; i++) {
+    a.free(handles[i]);
+  }
+}
+
+
 // Cache b frees objects of cache a. Cache a takes the slots and mappings back from the remote
 // lists when its local lists run out, so it reserves no new page or slab.
 TEST_F(AllocCacheTest, RemoteFreesReturnToOwner) {

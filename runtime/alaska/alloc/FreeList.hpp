@@ -64,6 +64,14 @@ namespace alaska::alloc {
     Item *available;
     Item *returned;
     uintptr_t cursor;
+    // The owner token of the per-thread state that owns this region. It never changes after
+    // the owner reserves the region.
+    uint64_t owner;
+
+    // True if the per-thread state with `token` owns this region.
+    bool ownedBy(uint64_t token) const {
+      return __atomic_load_n(&owner, __ATOMIC_RELAXED) == token;
+    }
 
     // Return an item from another thread. Any thread can call this.
     void pushRemote(Item *item) { publishRemote(returned, item); }

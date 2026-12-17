@@ -28,8 +28,9 @@ namespace alaska::alloc {
 
 
   // A handle policy. Each thread cache owns a list of slabs and takes mappings from one active
-  // slab. A free into the active slab is local. A free into any other slab goes to that slab's
-  // remote list, which the owner drains when the active slab runs out.
+  // slab. A free into the active slab is local on the fast path. A free into any other slab of
+  // the same cache is local on the slow path. A free into a slab of another cache goes to that
+  // slab's remote list, which the owner drains when it refills from the slab.
   struct SlabHandles {
     // True if `handle` names a live mapping in a reserved slab. The handle may carry an offset.
     static bool isLive(void *handle) {
@@ -51,6 +52,8 @@ namespace alaska::alloc {
     struct Local {
       Slab *active{};
       Slab *owned{};
+      // Zero until the first slab reservation.
+      uint64_t owner{};
 
       // Pop a mapping from the active slab. Returns null if the active slab is empty.
       ALASKA_INLINE MappingSlot *tryAcquire() { return active ? active->take() : nullptr; }
@@ -73,7 +76,11 @@ namespace alaska::alloc {
         if (!memory) {
           return nullptr;
         }
+        if (!owner) {
+          owner = newOwnerToken();
+        }
         active = static_cast<Slab *>(memory);
+        active->owner = owner;
         active->cursor = uintptr_t(active) + sizeof(Slab);
         active->nextOwned = owned;
         owned = active;
@@ -88,10 +95,16 @@ namespace alaska::alloc {
           slab->put(slot);
           return;
         }
-        releaseRemote(slab, slot);
+        releaseSlow(slab, slot);
       }
 
-      [[gnu::noinline]] static void releaseRemote(Slab *slab, MappingSlot *slot) {
+      // Return a mapping into a slab that is not active.
+      [[gnu::noinline]] void releaseSlow(Slab *slab, MappingSlot *slot) {
+        // Only the owner touches `available`, so a free into its own slab needs no atomic.
+        if (slab->ownedBy(owner)) {
+          slab->put(slot);
+          return;
+        }
         slab->pushRemote(slot);
       }
 

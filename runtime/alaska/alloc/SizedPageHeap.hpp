@@ -40,8 +40,9 @@ namespace alaska::alloc {
 
   // An object policy with size classes in 16-byte steps, in the style of mimalloc. Each thread
   // cache owns a list of pages per class and allocates from one active page per class. A free
-  // into the active page of its class is local. A free into any other page goes to that page's
-  // remote list, which the owner drains when the active page runs out.
+  // into the active page of its class is local on the fast path. A free into any other page of
+  // the same cache is local on the slow path. A free into a page of another cache goes to that
+  // page's remote list, which the owner drains when it refills from the page.
   struct SizedPageHeap {
     static constexpr uint32_t classes = 256;
 
@@ -63,6 +64,8 @@ namespace alaska::alloc {
     struct Local {
       SizedPage *active[classes]{};
       SizedPage *owned[classes]{};
+      // Zero until the first page reservation.
+      uint64_t owner{};
 
       // Take a slot from the active page of `cls` and record `mapping` in its header. Returns
       // the object address, or null if the active page is empty.
@@ -93,7 +96,11 @@ namespace alaska::alloc {
         if (!memory) {
           return nullptr;
         }
+        if (!owner) {
+          owner = newOwnerToken();
+        }
         page = static_cast<SizedPage *>(memory);
+        page->owner = owner;
         page->sizeClass = cls;
         page->cursor = uintptr_t(page) + SizedPage::firstSlot;
         page->nextOwned = owned[cls];
@@ -103,7 +110,7 @@ namespace alaska::alloc {
       }
 
       // Free the object at `data` if its page is the active page of its class. Returns false
-      // otherwise, and the caller must call releaseRemote.
+      // otherwise, and the caller must call releaseSlow.
       ALASKA_INLINE bool tryRelease(void *data) {
         auto *page = SizedPage::of(data);
         if (active[page->sizeClass] != page) {
@@ -113,8 +120,17 @@ namespace alaska::alloc {
         return true;
       }
 
-      [[gnu::noinline]] static void releaseRemote(void *data) {
-        SizedPage::of(data)->pushRemote(static_cast<Slot *>(data) - 1);
+      // Free the object at `data` into a page that is not active.
+      [[gnu::noinline]] void releaseSlow(void *data) {
+        auto *page = SizedPage::of(data);
+        auto *slot = static_cast<Slot *>(data) - 1;
+
+        // Only the owner touches `available`, so a free into its own page needs no atomic.
+        if (page->ownedBy(owner)) {
+          page->put(slot);
+          return;
+        }
+        page->pushRemote(slot);
       }
 
       // Unmap every owned page. Call only after every object in them is free and no other

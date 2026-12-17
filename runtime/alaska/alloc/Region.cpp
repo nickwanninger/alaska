@@ -174,4 +174,15 @@ namespace alaska::alloc {
 
   void releasePage(void *page) { munmap(page, pageBytes); }
 
+
+
+  //=========================
+  // Owner tokens
+  //=========================
+
+  static uint64_t lastOwnerToken = 0;
+
+
+  uint64_t newOwnerToken() { return __atomic_add_fetch(&lastOwnerToken, 1, __ATOMIC_RELAXED); }
+
 }  // namespace alaska::alloc

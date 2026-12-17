@@ -54,4 +54,9 @@ namespace alaska::alloc {
   // Give an object page back to the system. No slot in it may be live.
   void releasePage(void *page);
 
+  // A new owner token: nonzero and never returned before. A cache's per-thread state takes one
+  // when it first reserves a region and stores it in each region it reserves. The token moves
+  // with the state, so it names the state, not a thread or an address.
+  uint64_t newOwnerToken();
+
 }  // namespace alaska::alloc
