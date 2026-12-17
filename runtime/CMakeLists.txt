@@ -118,7 +118,7 @@ if(NOT ALASKA_CORE_ONLY) # -----------------------------------------------------
   message(STATUS "UNWIND: ${LIBUNWIND_LIBRARIES}")
 
   set(ALASKA_RT_SOURCES
-    rt/init.cpp
+    rt/runtime.cpp
     rt/halloc.cpp
     rt/compat.c
     rt/barrier.cpp
@@ -292,6 +292,11 @@ if (ALASKA_ENABLE_TESTING)
   include(GoogleTest)
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "test/*.cpp")
 
+  # The template allocator and the old HandleTable both map the handle table at the same base,
+  # so their tests run in separate processes.
+  set(ALLOC_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/test/alloc_test.cpp")
+  list(REMOVE_ITEM TEST_SOURCES ${ALLOC_TEST_SOURCES})
+
 
 	add_executable(
 		alaska_test
@@ -308,5 +313,11 @@ if (ALASKA_ENABLE_TESTING)
 	target_link_options(alaska_test PRIVATE -Wl,--disable-new-dtags)
 
 	gtest_discover_tests(alaska_test)
+
+
+  add_executable(alaska_alloc_test ${ALLOC_TEST_SOURCES})
+  target_link_libraries(alaska_alloc_test GTest::gtest_main alaska_core dl pthread)
+  target_link_options(alaska_alloc_test PRIVATE -Wl,--disable-new-dtags)
+  gtest_discover_tests(alaska_alloc_test)
 
 endif(ALASKA_ENABLE_TESTING)
