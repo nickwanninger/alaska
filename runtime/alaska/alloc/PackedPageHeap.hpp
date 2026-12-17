@@ -23,15 +23,18 @@ namespace alaska::alloc {
   // free touch the descriptor and the header array, not the object. Objects are packed at the
   // class size with no per-object padding, and every object is 16-byte aligned.
   struct PackedPage : FreeList<Slot> {
-    static constexpr uintptr_t firstHeader = 64;
+    static constexpr uintptr_t firstHeader = 72;
 
     PackedPage *nextOwned;
     uint32_t sizeClass;
-    // ceil(2^32 / class size). For an offset that is a multiple of the class size and smaller
-    // than pageBytes, (offset * divisor) >> 32 is the exact quotient.
-    uint32_t divisor;
+    // ceil(2^35 / class size). For an offset that is a multiple of the class size and smaller
+    // than pageBytes, (offset * headerDivisor) >> 32 is exactly 8 times the quotient: the
+    // offset of the object's header in the header array.
+    uint32_t headerDivisor;
     uintptr_t objects;
     uintptr_t headerEnd;
+    // Object i is at header(i) * (class size / 8) + objectBias, in modulo 2^64 arithmetic.
+    uintptr_t objectBias;
 
     static PackedPage *of(const void *data) { return regionOf<PackedPage, pageBytes>(data); }
 
@@ -39,8 +42,8 @@ namespace alaska::alloc {
 
     // The header of the object at `data`.
     Slot *headerOf(void *data) const {
-      uintptr_t index = ((uintptr_t(data) - objects) * divisor) >> 32;
-      return reinterpret_cast<Slot *>(headers() + index * sizeof(Slot));
+      uintptr_t offset = ((uintptr_t(data) - objects) * headerDivisor) >> 32;
+      return reinterpret_cast<Slot *>(headers() + offset);
     }
 
     // Size the header array: the largest count whose headers and objects fit in the page.
@@ -53,9 +56,10 @@ namespace alaska::alloc {
 
       owner = token;
       sizeClass = cls;
-      divisor = ((1UL << 32) + size - 1) / size;
+      headerDivisor = ((1UL << 35) + size - 1) / size;
       headerEnd = headers() + count * sizeof(Slot);
       objects = (headerEnd + 15) & ~15UL;
+      objectBias = objects - headers() * (size / sizeof(Slot));
       cursor = headers();
     }
 
@@ -67,8 +71,12 @@ namespace alaska::alloc {
         return nullptr;
       }
       slot->owner = mapping;
-      uintptr_t index = (uintptr_t(slot) - headers()) / sizeof(Slot);
-      return reinterpret_cast<void *>(objects + index * (cls + 1) * 16);
+      uintptr_t data = uintptr_t(slot) * ((cls + 1) * 16 / sizeof(Slot)) + objectBias;
+      // A slot always maps to an object, so the caller needs no null check.
+      if (!data) {
+        __builtin_unreachable();
+      }
+      return reinterpret_cast<void *>(data);
     }
 
     ALASKA_INLINE void release(void *data) { put(headerOf(data)); }
