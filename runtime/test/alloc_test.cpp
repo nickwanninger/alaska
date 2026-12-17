@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <alaska/alloc/Allocator.hpp>
+#include <alaska/alloc/PackedPageHeap.hpp>
 #include <alaska/alloc/SizedPageHeap.hpp>
 #include <alaska/alloc/SlabHandles.hpp>
 #include <alaska/alloc/SystemHeap.hpp>
@@ -16,7 +17,6 @@
 
 using namespace alaska::alloc;
 
-using Cache = ThreadCache<SlabHandles, SizedPageHeap>;
 using ThreadBoundCache = ThreadCache<SlabHandles, SizedPageHeap, ThreadOwner>;
 using TestAllocator = Allocator<ThreadBoundCache, SystemHeap>;
 
@@ -29,60 +29,93 @@ static void *dataOf(void *handle) { return alaska::Mapping::translate(handle); }
 // Thread cache
 //=========================
 
-// Each test owns its caches and releases their storage.
+// Each test runs on every page layout. Each test owns its caches and releases their storage.
+template <class Heap>
 class AllocCacheTest : public ::testing::Test {
  public:
+  using Cache = ThreadCache<SlabHandles, Heap>;
+  using Page = typename Heap::PageType;
+
   void TearDown() override {
-    a.releaseStorage();
-    b.releaseStorage();
+    this->a.releaseStorage();
+    this->b.releaseStorage();
   }
 
   Cache a;
   Cache b;
 };
 
+using PageLayouts = ::testing::Types<SizedPageHeap, PackedPageHeap>;
+TYPED_TEST_SUITE(AllocCacheTest, PageLayouts);
 
-TEST_F(AllocCacheTest, EveryClassRoundTrips) {
-  for (size_t size = 1; size < SizedPageHeap::maxSize; size++) {
-    void *handle = a.alloc(size);
+
+TYPED_TEST(AllocCacheTest, EveryClassRoundTrips) {
+  for (size_t size = 1; size < TypeParam::maxSize; size++) {
+    void *handle = this->a.alloc(size);
     ASSERT_NE(handle, nullptr) << "size " << size;
     ASSERT_TRUE(alaska::Mapping::is_handle_slow(handle));
     ASSERT_TRUE(SlabHandles::isLive(handle));
 
     void *data = dataOf(handle);
     ASSERT_EQ(uintptr_t(data) % 16, 0u);
-    ASSERT_GE(Cache::usableSize(handle), size);
-    ASSERT_LT(Cache::usableSize(handle), size + 16);
-    memset(data, 0xa5, Cache::usableSize(handle));
+    ASSERT_GE(TestFixture::Cache::usableSize(handle), size);
+    ASSERT_LT(TestFixture::Cache::usableSize(handle), size + 16);
+    uintptr_t page = uintptr_t(TestFixture::Page::of(data));
+    ASSERT_LE(uintptr_t(data) + TestFixture::Cache::usableSize(handle), page + pageBytes);
+    memset(data, 0xa5, TestFixture::Cache::usableSize(handle));
 
-    a.free(handle);
+    this->a.free(handle);
     ASSERT_FALSE(SlabHandles::isLive(handle));
   }
 }
 
 
-TEST_F(AllocCacheTest, LocalFreeReusesHandleAndSlot) {
-  void *first = a.alloc(32);
-  void *firstData = dataOf(first);
-  a.free(first);
+// Fill several whole pages of each class with a pattern per object. An object that overlaps
+// another object, a header, or the descriptor breaks a pattern or the free lists.
+TYPED_TEST(AllocCacheTest, FullPagesKeepObjectsApart) {
+  for (size_t size : {16, 48, 160, 1008, 4080}) {
+    size_t count = 3 * pageBytes / size;
+    std::vector<void *> handles;
+    for (size_t i = 0; i < count; i++) {
+      void *handle = this->a.alloc(size);
+      ASSERT_NE(handle, nullptr);
+      memset(dataOf(handle), int(i & 0xff), size);
+      handles.push_back(handle);
+    }
 
-  void *second = a.alloc(32);
-  EXPECT_EQ(second, first);
-  EXPECT_EQ(dataOf(second), firstData);
-  a.free(second);
+    for (size_t i = 0; i < count; i++) {
+      auto *bytes = static_cast<unsigned char *>(dataOf(handles[i]));
+      for (size_t j = 0; j < size; j++) {
+        ASSERT_EQ(bytes[j], i & 0xff) << "size " << size << " object " << i << " byte " << j;
+      }
+      this->a.free(handles[i]);
+    }
+  }
 }
 
 
-TEST_F(AllocCacheTest, InteriorHandleIsLive) {
-  void *handle = a.alloc(64);
+TYPED_TEST(AllocCacheTest, LocalFreeReusesHandleAndSlot) {
+  void *first = this->a.alloc(32);
+  void *firstData = dataOf(first);
+  this->a.free(first);
+
+  void *second = this->a.alloc(32);
+  EXPECT_EQ(second, first);
+  EXPECT_EQ(dataOf(second), firstData);
+  this->a.free(second);
+}
+
+
+TYPED_TEST(AllocCacheTest, InteriorHandleIsLive) {
+  void *handle = this->a.alloc(64);
   void *interior = (void *)(uintptr_t(handle) + 40);
   EXPECT_TRUE(SlabHandles::isLive(interior));
-  a.free(handle);
+  this->a.free(handle);
   EXPECT_FALSE(SlabHandles::isLive(interior));
 }
 
 
-TEST_F(AllocCacheTest, NonHandlesAreNotLive) {
+TYPED_TEST(AllocCacheTest, NonHandlesAreNotLive) {
   int local = 0;
   EXPECT_FALSE(SlabHandles::isLive(nullptr));
   EXPECT_FALSE(SlabHandles::isLive(&local));
@@ -93,14 +126,14 @@ TEST_F(AllocCacheTest, NonHandlesAreNotLive) {
 
 
 // More objects than one slab has mappings, so the cache grows across slabs and pages.
-TEST_F(AllocCacheTest, GrowsAcrossSlabsAndPages) {
+TYPED_TEST(AllocCacheTest, GrowsAcrossSlabsAndPages) {
   constexpr size_t count = (slabBytes / sizeof(MappingSlot)) + 1000;
 
   std::vector<void *> handles;
   std::set<uintptr_t> slabs;
   std::set<uintptr_t> data;
   for (size_t i = 0; i < count; i++) {
-    void *handle = a.alloc(16);
+    void *handle = this->a.alloc(16);
     ASSERT_NE(handle, nullptr);
     handles.push_back(handle);
     slabs.insert(uintptr_t(alaska::Mapping::from_handle(handle)) / slabBytes);
@@ -111,65 +144,65 @@ TEST_F(AllocCacheTest, GrowsAcrossSlabsAndPages) {
 
   for (size_t i = 0; i < count; i++) {
     ASSERT_EQ(*(size_t *)dataOf(handles[i]), i);
-    a.free(handles[i]);
+    this->a.free(handles[i]);
   }
 }
 
 
 // A free by the owning cache into a page or slab that is not active uses the owner's local
 // list. A free by another cache uses the remote list.
-TEST_F(AllocCacheTest, OwnerFreesIntoInactiveRegionsAreLocal) {
+TYPED_TEST(AllocCacheTest, OwnerFreesIntoInactiveRegionsAreLocal) {
   constexpr size_t count = slabBytes / sizeof(MappingSlot) + 1;
 
   std::vector<void *> handles;
   for (size_t i = 0; i < count; i++) {
-    handles.push_back(a.alloc(32));
+    handles.push_back(this->a.alloc(32));
   }
 
   void *first = handles[0];
   void *second = handles[1];
-  auto *page = SizedPage::of(dataOf(first));
+  auto *page = TestFixture::Page::of(dataOf(first));
   auto *slab = Slab::of(MappingSlot::from(first));
-  ASSERT_NE(a.objects.active[SizedPageHeap::sizeClass(32)], page);
-  ASSERT_NE(a.handles.active, slab);
+  ASSERT_NE(this->a.objects.active[TypeParam::sizeClass(32)], page);
+  ASSERT_NE(this->a.handles.active, slab);
 
-  auto *firstSlot = static_cast<Slot *>(dataOf(first)) - 1;
-  a.free(first);
+  auto *firstSlot = page->headerOf(dataOf(first));
+  this->a.free(first);
   EXPECT_EQ(page->available, firstSlot);
   EXPECT_EQ(page->returned, nullptr);
   EXPECT_EQ(slab->available, MappingSlot::from(first));
   EXPECT_EQ(slab->returned, nullptr);
 
-  auto *secondSlot = static_cast<Slot *>(dataOf(second)) - 1;
-  b.free(second);
+  auto *secondSlot = page->headerOf(dataOf(second));
+  this->b.free(second);
   EXPECT_EQ(page->available, firstSlot);
   EXPECT_EQ(page->returned, secondSlot);
   EXPECT_EQ(slab->returned, MappingSlot::from(second));
 
   for (size_t i = 2; i < count; i++) {
-    a.free(handles[i]);
+    this->a.free(handles[i]);
   }
 }
 
 
 // Cache b frees objects of cache a. Cache a takes the slots and mappings back from the remote
 // lists when its local lists run out, so it reserves no new page or slab.
-TEST_F(AllocCacheTest, RemoteFreesReturnToOwner) {
+TYPED_TEST(AllocCacheTest, RemoteFreesReturnToOwner) {
   constexpr size_t count = 1000;
 
   std::vector<void *> handles;
   std::set<uintptr_t> pages;
   std::set<uintptr_t> slabs;
   for (size_t i = 0; i < count; i++) {
-    void *handle = a.alloc(32);
+    void *handle = this->a.alloc(32);
     handles.push_back(handle);
-    pages.insert(uintptr_t(SizedPage::of(dataOf(handle))));
+    pages.insert(uintptr_t(TestFixture::Page::of(dataOf(handle))));
     slabs.insert(uintptr_t(Slab::of(MappingSlot::from(handle))));
   }
 
   std::thread([&] {
     for (void *handle : handles) {
-      b.free(handle);
+      this->b.free(handle);
     }
   }).join();
 
@@ -179,31 +212,31 @@ TEST_F(AllocCacheTest, RemoteFreesReturnToOwner) {
 
   std::vector<void *> again;
   for (size_t i = 0; i < count; i++) {
-    void *handle = a.alloc(32);
+    void *handle = this->a.alloc(32);
     again.push_back(handle);
-    EXPECT_TRUE(pages.count(uintptr_t(SizedPage::of(dataOf(handle)))));
+    EXPECT_TRUE(pages.count(uintptr_t(TestFixture::Page::of(dataOf(handle)))));
     EXPECT_TRUE(slabs.count(uintptr_t(Slab::of(MappingSlot::from(handle)))));
   }
 
   for (void *handle : again) {
-    a.free(handle);
+    this->a.free(handle);
   }
 }
 
 
 // Several threads free into one cache's pages and slabs at the same time.
-TEST_F(AllocCacheTest, ConcurrentRemoteFrees) {
+TYPED_TEST(AllocCacheTest, ConcurrentRemoteFrees) {
   constexpr size_t threads = 4;
   constexpr size_t perThread = 5000;
 
   std::vector<void *> handles;
   for (size_t i = 0; i < threads * perThread; i++) {
-    handles.push_back(a.alloc(1 + i % 512));
+    handles.push_back(this->a.alloc(1 + i % 512));
   }
 
-  std::vector<Cache *> caches;
+  std::vector<typename TestFixture::Cache *> caches;
   for (size_t t = 0; t < threads; t++) {
-    caches.push_back(new Cache());
+    caches.push_back(new typename TestFixture::Cache());
   }
 
   std::vector<std::thread> workers;
@@ -226,12 +259,12 @@ TEST_F(AllocCacheTest, ConcurrentRemoteFrees) {
   std::set<void *> reused;
   std::set<void *> reusedData;
   for (size_t i = 0; i < handles.size(); i++) {
-    void *handle = a.alloc(1 + i % 512);
+    void *handle = this->a.alloc(1 + i % 512);
     ASSERT_TRUE(reused.insert(handle).second);
     ASSERT_TRUE(reusedData.insert(dataOf(handle)).second);
   }
   for (void *handle : reused) {
-    a.free(handle);
+    this->a.free(handle);
   }
 
   for (auto *cache : caches) {
