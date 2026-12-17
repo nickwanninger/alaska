@@ -25,7 +25,7 @@ namespace alaska::alloc {
   //
   // `Page` sets the layout of slots and reverse mappings inside a page. It must provide:
   //   uint32_t sizeClass; Page *nextOwned; bool ownedBy(uint64_t token) const;
-  //   static Page *of(const void *data);
+  //   static Page *of(const void *data); Slot *headerOf(void *data);
   //   void init(size_t cls, uint64_t owner);   (on a zeroed page)
   //   bool supply();
   //   void *allocate(size_t cls, MappingSlot *mapping);   (null if the page has no free slot)
@@ -49,6 +49,9 @@ namespace alaska::alloc {
 
     // The usable size of the object at `data`.
     static size_t usableSize(const void *data) { return classSize(Page::of(data)->sizeClass); }
+
+    // The mapping of the live object at `data`: the reverse mapping in its header.
+    static MappingSlot *mappingOf(void *data) { return Page::of(data)->headerOf(data)->owner; }
 
 
     // The per-thread state. Only the owning thread calls these methods.

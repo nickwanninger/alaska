@@ -1,53 +1,38 @@
-// This code is shared between yukon and yukon_stub.
-// It is here just to make sure the two systems stay in sync.
-// The main thing it does it optimize the acces to the runtime and thread cache.
+/*
+ * This file is part of the Alaska Handle-Based Memory Management System
+ *
+ * Copyright (c) 2026, Nick Wanninger <ncw@u.northwestern.edu>
+ * Copyright (c) 2026, The Constellation Project
+ * All rights reserved.
+ *
+ * This is free software.  You are permitted to use, redistribute,
+ * and modify it as specified in the file "LICENSE".
+ */
 
+// The parts of yukon and yukon_stub that do not depend on the allocation mode: the libc entry
+// points, the region-of-interest markers, and the fault handler. Include this file once, after
+// defining `YukonAllocator`.
 
-#define _GLIBCXX_INCLUDE_NEXT_C_HEADERS
+#pragma once
 
-#include <alaska/core/ThreadCache.hpp>
-#include <alaska/core/Runtime.hpp>
-#include <sys/ioctl.h>
-#include <sys/signal.h>
-#include <math.h>
+#include <alaska/util/Logger.hpp>
+#include <rt/Allocator.hpp>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <ucontext.h>
+#include <unistd.h>
+
 #include "./aligned.h"
 
-#define CONSTRUCTOR __attribute__((constructor))
-#define DESTRUCTOR __attribute__((destructor))
-
-
-#define CSR_HTBASE 0xc2
-#define CSR_HTDUMP 0xc3
-#define CSR_HTINVAL 0xc4
+#define PUBLIC __attribute__((visibility("default")))
 
 
 
-#define write_csr(reg, val) \
-  ({ asm volatile("csrw %0, %1" ::"i"(reg), "rK"((uint64_t)val) : "memory"); })
-
-
-#define read_csr(csr, val) \
-  __asm__ __volatile__("csrr %0, %1" : "=r"(val) : "n"(csr) : /* clobbers: none */);
-
-
-
-#define INSTCOUNT_MALLOC 0
-#define INSTCOUNT_CALLOC 1
-#define INSTCOUNT_FREE 2
-#define INSTCOUNT_REALLOC 3
-#define INSTCOUNT_GETSIZE 4
-static struct {
-  const char *name;
-  uint64_t count;
-  uint64_t instructions;
-} inst_counts[] = {
-    // In the order of the INSTCOUNT_* indexes.
-    {"malloc", 0, 0}, {"calloc", 0, 0}, {"free", 0, 0}, {"realloc", 0, 0}, {"getsize", 0, 0},
-};
-
-
-// #define INSTRUCTION_TRACKER(x) InstructionTracker inst_tracker(x)
-#define INSTRUCTION_TRACKER(x)
+//=========================
+// Cycle counters
+//=========================
 
 #if defined(__riscv)
 static inline uint64_t read_instret() {
@@ -62,7 +47,6 @@ static inline uint64_t read_cycles() {
   return cycles;
 }
 #elif defined(__x86_64__)
-// x86 has no user-mode instruction counter, so the ROI instruction count is 0.
 static inline uint64_t read_instret() { return 0; }
 
 static inline uint64_t read_cycles() { return __builtin_ia32_rdtsc(); }
@@ -72,258 +56,112 @@ static inline uint64_t read_cycles() { return __builtin_ia32_rdtsc(); }
 
 
 
-
-static void CONSTRUCTOR print_inst_counts_init() {
-  atexit([]() {
-    for (size_t i = 0; i < sizeof(inst_counts) / sizeof(inst_counts[0]); i++) {
-      uint64_t instructions = inst_counts[i].instructions;
-      if (instructions == 0) continue;
-      uint64_t count = inst_counts[i].count;
-      double avg = (double)instructions / (double)count;
-      printf("YUKON_INSTRUCTION_STAT=%s sum_inst:%zu, calls:%zu, avg:%lf\n", inst_counts[i].name,
-             instructions, count, avg);
-    }
-  });
-}
-
-
-struct InstructionTracker {
-  uint64_t start_inst;
-  int dst_index;
-  InstructionTracker(int dst_index)
-      : dst_index(dst_index) {
-    start_inst = read_instret();
-  }
-  ~InstructionTracker() {
-    auto i = read_instret() - start_inst;
-    inst_counts[dst_index].instructions += i;
-    inst_counts[dst_index].count++;
-  }
-};
-
-
-
-
-
-static char stdout_buf[BUFSIZ];
-static char stderr_buf[BUFSIZ];
-
-
-// ------------------------- LOCALIZATION ------------------------- //
-
-/* Used to chat w/ the kernel module to deliver timer interrupts for dumping */
-struct yukon_schedule_arg {
-  unsigned long handler_address;  // Address of the handler function
-  unsigned long delay;            // Delay in microseconds before scheduling
-};
-
-#define YUKON_IOCTL_MAGIC 'y'
-#define YUKON_IOCTL_SCHEDULE _IOR(YUKON_IOCTL_MAGIC, 0, struct yukon_schedule_arg *)
-#define YUKON_IOCTL_RETURN _IO(YUKON_IOCTL_MAGIC, 1)
-
-static volatile long localization_latch = 0;
-static uint64_t yukon_mean_dump_interval = 100'000;  // measured in microseconds.
-
-// This is true if localization is enabled in the system.
-// There are a few ways to disble localization, such as environment variables and the user-facing
-// `yukon_enable_localization` function. This is used independently of the below state machine.
-static bool enable_localization = false;
-
-enum LocalizationState {
-  LS_DISABLED,
-  LS_PENDING,
-  LS_LOCALIZING,
-  LS_DEFERRED,
-  LS_SCHEDULING,
-};
-const char *localization_state_names[] = {"Disabled", "Pending", "Localizing", "Deferred",
-                                          "Scheduling"};
-
-static LocalizationState localization_state = LS_DISABLED;
-static void localizer_state_transition(LocalizationState new_state) {
-  // alaska::printf("YUKON: localization state transition: %10s -> %10s   depth=%3d\n",
-  //     localization_state_names[localization_state], localization_state_names[new_state],
-  //     localization_latch);
-
-  localization_state = new_state;
-}
-
-
-static void yukon_dump_alarm_handler(int sig);
-
-static unsigned int seed;
-
-// Box-Muller transform to generate Gaussian random numbers
-static float yukon_gaussian_random(float mean, float stddev) {
-  // Generate two uniform random numbers
-  float u1 = ((float)rand_r(&seed) + 1.0) / ((float)RAND_MAX + 1.0);
-  float u2 = ((float)rand_r(&seed) + 1.0) / ((float)RAND_MAX + 1.0);
-
-  // Box-Muller transformation
-  float mag = stddev * sqrt(-2.0 * log(u1));
-  return mag * sin(2.0 * M_PI * u2) + mean;
-}
-
-static void schedule_localization_interrupt(uint64_t interval_override = 0) {
-  if (localization_state == LS_PENDING) {
-    // alaska::printf("YUKON: localization already scheduled, not scheduling again.\n");
-    localizer_state_transition(LS_PENDING);
-    return;
-  }
-
-  if (!enable_localization) {
-    localizer_state_transition(LS_DISABLED);
-    return;
-  }
-
-  localizer_state_transition(LS_SCHEDULING);
-
-  // uint64_t interval = interval_override != 0 ? interval_override
-  //                                            : yukon_gaussian_random(yukon_mean_dump_interval,
-  //                                                  yukon_mean_dump_interval / 3);
-
-  uint64_t interval = interval_override != 0 ? interval_override : yukon_mean_dump_interval;
-
-  // Apply a minimum interval for safety (or something)
-  constexpr uint64_t min_interval = 20;
-  if (interval < min_interval) interval = min_interval;
-
-
-  // Mark this before we schedule the alarm to make sure it is set before the handler runs.
-  localizer_state_transition(LS_PENDING);
-
-  struct yukon_schedule_arg arg;
-  arg.delay = interval;
-  arg.handler_address = (unsigned long)yukon_dump_alarm_handler;
-  long res = ioctl(alaska::HandleTable::get_ht_fd(), YUKON_IOCTL_SCHEDULE, &arg);
-
-
-  if (res < 0) {
-    printf("fd = %d\n", alaska::HandleTable::get_ht_fd());
-    perror("Failed to schedule localization");
-    exit(-1);
-  }
-}
-
-
-constexpr size_t DUMP_SIZE = 16 + 512;
-
-static int dump_htlb_into(alaska::ThreadCache *tc, alaska::handle_id_t *space) {
-  auto fd = alaska::HandleTable::get_ht_fd();
-  memset(space, 0, DUMP_SIZE * sizeof(alaska::handle_id_t));  // This memset is gross!
-  int r = read(fd, space, DUMP_SIZE * sizeof(alaska::handle_id_t));
-  return r;
-}
-
-// This method attempts to localize by feeding the thread cache with new dump data.
-// It returns true if anything was able to be done, and false if it should try again later.
-__attribute__((noinline)) static bool attempt_localization(void) {
-  localizer_state_transition(LS_LOCALIZING);
-  if (localization_latch) {
-    return false;
-  }
-
-
-  return true;
-}
-
-
-static int num_localization_interrupts = 0;
-static uint64_t total_localization_cycles = 0;
-static uint64_t start_cycles = 0;
-
-static void yukon_dump_alarm_handler(int sig) {
-  auto start = read_cycles();
-  bool localized = attempt_localization();
-  auto end = read_cycles();
-
-  total_localization_cycles += (end - start);
-  if (start_cycles == 0) {
-    start_cycles = start;
-  }
-
-
-  num_localization_interrupts++;
-  auto total_cycles = end - start_cycles;
-
-  if (num_localization_interrupts == 25) {
-    float percent = (float)total_localization_cycles / (float)total_cycles * 100.0f;
-    alaska::printf("localization %f%% of runtime\n", percent);
-    num_localization_interrupts = 0;
-  }
-
-  if (localized) {
-    // Successfully localized! Schedule the next one!
-    schedule_localization_interrupt();
-  } else {
-    // Oh no! We couldn't localize right now, so we need to defer the localization.
-    localizer_state_transition(LS_DEFERRED);
-  }
-}
-
-
-
-struct LocalizationLatch {
-  LocalizationLatch() {
-    localization_latch = 1;
-    // localization_latch++;
-  }
-  ~LocalizationLatch() {
-    localization_latch = 0;
-    // localization_latch--;
-    if (localization_state == LS_DEFERRED) {
-      yukon_dump_alarm_handler(SIGPROF);
-    }
-  }
-};
-
-
-
-void CONSTRUCTOR alaska_init(void) {
-  seed = rand();
-  setvbuf(stdout, stdout_buf, _IOLBF, BUFSIZ);
-  setvbuf(stderr, stderr_buf, _IOLBF, BUFSIZ);
-  unsetenv("LD_PRELOAD");
-
-  alaska::handle_id_t t[DUMP_SIZE];
-  auto *tc = alaska::ThreadCache::current();
-  dump_htlb_into(tc, t);
-}
-
-
-// Fwd Declare.
-extern "C" void yukon_enable_localization(int enable);
+//=========================
+// Region of interest
+//=========================
 
 static int in_roi = 0;
 static uint64_t roi_start_insts = 0;
 static uint64_t roi_start_cycles = 0;
 
-extern "C" __attribute__((visibility("default"))) void yukon_change_roi(int roi_enabled) {
+
+// Benchmarks find this with dlsym and call it at the start and end of their measured region.
+extern "C" PUBLIC void yukon_change_roi(int roi_enabled) {
   if (roi_enabled) {
-    alaska::printf("YUKON: entering ROI\n");
-
-    yukon_enable_localization(true);
-
     roi_start_insts = read_instret();
     roi_start_cycles = read_cycles();
-
     alaska::printf("YUKON_START_CRITICAL=%zu\n", roi_start_cycles);
     in_roi = 1;
-
-  } else {
-    if (!in_roi) {
-      return;
-    }
-    auto end_insts = read_instret();
-    auto end_cycles = read_cycles();
-
-    yukon_enable_localization(false);
-
-    alaska::printf("YUKON_END_CRITICAL=%zu\n", end_cycles);
-    alaska::printf("YUKON_ROI_CYCLES=%zu\n", end_cycles - roi_start_cycles);
-    alaska::printf("YUKON_ROI_INSTRET=%zu\n", end_insts - roi_start_insts);
-    in_roi = 0;
+    return;
   }
+
+  if (!in_roi) {
+    return;
+  }
+  uint64_t end_insts = read_instret();
+  uint64_t end_cycles = read_cycles();
+  alaska::printf("YUKON_END_CRITICAL=%zu\n", end_cycles);
+  alaska::printf("YUKON_ROI_CYCLES=%zu\n", end_cycles - roi_start_cycles);
+  alaska::printf("YUKON_ROI_INSTRET=%zu\n", end_insts - roi_start_insts);
+  in_roi = 0;
 }
 
-// .. Then the rest of the code follows, after including this file.
+
+// Localization is not part of this runtime. These stay so that callers still link.
+extern "C" PUBLIC void yukon_enable_localization(int) {}
+
+extern "C" PUBLIC void yukon_enable_printing(int) {}
+
+
+
+//=========================
+// Fault handler
+//=========================
+
+// Print the faulting address, the program counter and the address map, then exit.
+static void yukon_fault_handler(int sig, siginfo_t *info, void *context) {
+  alaska::printf("YUKON: fault %d at address: %p\n", sig, info->si_addr);
+#if defined(__riscv)
+  auto *uc = static_cast<ucontext_t *>(context);
+  alaska::printf("YUKON: Instruction pointer: %p\n", (void *)uc->uc_mcontext.__gregs[REG_PC]);
+#else
+  (void)context;
+#endif
+
+  char command[64];
+  snprintf(command, sizeof(command), "cat /proc/%d/maps", getpid());
+  // The shell must not load this library again.
+  setenv("LD_PRELOAD", "", 1);
+  system(command);
+  exit(-1);
+}
+
+
+static void __attribute__((constructor)) yukon_install_fault_handler(void) {
+  struct sigaction action = {};
+  action.sa_sigaction = yukon_fault_handler;
+  sigemptyset(&action.sa_mask);
+  action.sa_flags = SA_SIGINFO;
+  sigaction(SIGSEGV, &action, nullptr);
+  sigaction(SIGILL, &action, nullptr);
+}
+
+
+
+//=========================
+// libc entry points
+//=========================
+
+static void *yukon_aligned(size_t alignment, size_t size) {
+  return YukonAllocator::hallocAligned(alignment, size);
+}
+
+
+PUBLIC void *operator new(size_t size) { return malloc(size); }
+PUBLIC void *operator new[](size_t size) { return malloc(size); }
+PUBLIC void operator delete(void *pointer) noexcept { free(pointer); }
+PUBLIC void operator delete(void *pointer, size_t) noexcept { free(pointer); }
+PUBLIC void operator delete[](void *pointer) noexcept { free(pointer); }
+
+
+extern "C" {
+PUBLIC void *malloc(size_t size) { return YukonAllocator::halloc(size); }
+PUBLIC void *calloc(size_t count, size_t size) { return YukonAllocator::hcalloc(count, size); }
+PUBLIC void *realloc(void *pointer, size_t size) { return YukonAllocator::hrealloc(pointer, size); }
+PUBLIC void free(void *pointer) { YukonAllocator::hfree(pointer); }
+PUBLIC size_t malloc_usable_size(void *pointer) { return YukonAllocator::usableSize(pointer); }
+
+PUBLIC int posix_memalign(void **memptr, size_t alignment, size_t size) {
+  return shared_posix_memalign(yukon_aligned, memptr, alignment, size);
+}
+
+PUBLIC void *aligned_alloc(size_t alignment, size_t size) {
+  return shared_aligned_alloc(yukon_aligned, alignment, size);
+}
+
+PUBLIC void *memalign(size_t alignment, size_t size) {
+  return shared_memalign(yukon_aligned, alignment, size);
+}
+
+PUBLIC void *valloc(size_t size) { return shared_valloc(yukon_aligned, size); }
+}

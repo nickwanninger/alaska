@@ -11,10 +11,39 @@
 
 #include <alaska/alloc/Region.hpp>
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 
 namespace alaska::alloc {
+
+  //=========================
+  // Reserved ranges
+  //=========================
+
+  uintptr_t reserveRange(uintptr_t bytes, uintptr_t alignment) {
+    // Map one extra alignment unit, then trim the ends.
+    uintptr_t length = bytes + alignment;
+    void *memory = mmap(nullptr, length, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (memory == MAP_FAILED) {
+      return 0;
+    }
+
+    uintptr_t start = reinterpret_cast<uintptr_t>(memory);
+    uintptr_t aligned = (start + alignment - 1) & ~(alignment - 1);
+    uintptr_t end = aligned + bytes;
+    if (aligned != start) {
+      munmap(memory, aligned - start);
+    }
+    if (end != start + length) {
+      munmap(reinterpret_cast<void *>(end), start + length - end);
+    }
+    return aligned;
+  }
+
+
 
   //=========================
   // Handle slabs
@@ -35,6 +64,10 @@ namespace alaska::alloc {
   // supplies their memory.
   static bool rangeMapped = false;
 
+  // The Yukon kernel module's device. When it backs the slab range, the module supplies the
+  // memory of each slab on its first touch and points the HTLB at it.
+  static int handleTableDevice = -1;
+
 
   static bool isSlabBitSet(uintptr_t index) {
     uint64_t word = __atomic_load_n(&reservedSlabs[index / wordBits], __ATOMIC_ACQUIRE);
@@ -54,13 +87,34 @@ namespace alaska::alloc {
   }
 
 
-  // Map the whole slab range once, without committing memory. Returns false if another mapping
-  // already uses part of the range.
-  static bool mapRange() {
+  // Open /dev/alaska unless the build has no Yukon hardware or ALASKA_ANON_HANDLE_TABLE is set.
+  // Returns -1 when the handle table uses anonymous memory.
+  static int openHandleTableDevice() {
+#if defined(__riscv) && !defined(ALASKA_YUKON_NO_HARDWARE)
+    if (getenv("ALASKA_ANON_HANDLE_TABLE") == nullptr) {
+      return open("/dev/alaska", O_RDWR);
+    }
+#endif
+    return -1;
+  }
+
+
+  // Map the whole slab range once. Returns false if another mapping already uses part of it.
+  static bool mapSlabRange() {
     auto *address = reinterpret_cast<void *>(slabBase);
     uintptr_t length = slabLimit - slabBase;
-    void *memory = mmap(address, length, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+
+    // The kernel module allocates handle table memory on fault and keeps the table dense, so
+    // slabs must be taken from the bottom of the range up. reserveSlab does that.
+    handleTableDevice = openHandleTableDevice();
+    void *memory;
+    if (handleTableDevice >= 0) {
+      memory = mmap(address, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE,
+                    handleTableDevice, 0);
+    } else {
+      memory = mmap(address, length, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    }
     if (memory == address) {
       return true;
     }
@@ -77,7 +131,7 @@ namespace alaska::alloc {
     pthread_mutex_lock(&slabLock);
 
     if (!rangeMapped) {
-      rangeMapped = mapRange();
+      rangeMapped = mapSlabRange();
     }
 
     void *slab = nullptr;
@@ -100,8 +154,11 @@ namespace alaska::alloc {
   void releaseSlab(void *slab) {
     uintptr_t index = (reinterpret_cast<uintptr_t>(slab) - slabBase) / slabBytes;
 
-    // Give the memory back but keep the range mapped. The next touch reads zero.
-    madvise(slab, slabBytes, MADV_DONTNEED);
+    // Give anonymous memory back but keep the range mapped. The next touch reads zero. Device
+    // memory stays: the module owns it.
+    if (handleTableDevice < 0) {
+      madvise(slab, slabBytes, MADV_DONTNEED);
+    }
 
     pthread_mutex_lock(&slabLock);
     setSlabBit(index, false);
@@ -120,57 +177,40 @@ namespace alaska::alloc {
   }
 
 
+  int handleTableDescriptor() { return handleTableDevice; }
+
+
 
   //=========================
   // Object pages
   //=========================
 
-  // Pages come from chunks so that most reservations need no system call.
-  static constexpr uintptr_t chunkBytes = 4UL << 20;
-
   static pthread_mutex_t pageLock = PTHREAD_MUTEX_INITIALIZER;
-  static uintptr_t chunkNext = 0;
-  static uintptr_t chunkEnd = 0;
 
+  // The next page of the range that was never reserved.
+  static uintptr_t pageNext = 0;
 
-  // Map a chunk of chunkBytes aligned to pageBytes. Returns 0 when the system is out of memory.
-  static uintptr_t mapChunk() {
-    // Map one extra page, then trim the ends to the alignment.
-    uintptr_t length = chunkBytes + pageBytes;
-    void *memory =
-        mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (memory == MAP_FAILED) {
-      return 0;
-    }
-
-    uintptr_t start = reinterpret_cast<uintptr_t>(memory);
-    uintptr_t aligned = (start + pageBytes - 1) & ~(pageBytes - 1);
-    uintptr_t end = aligned + chunkBytes;
-    if (aligned != start) {
-      munmap(memory, aligned - start);
-    }
-    if (end != start + length) {
-      munmap(reinterpret_cast<void *>(end), start + length - end);
-    }
-    return aligned;
-  }
+  // Released pages, linked through their first word.
+  static void *freePages = nullptr;
 
 
   void *reservePage() {
     pthread_mutex_lock(&pageLock);
 
-    if (chunkNext == chunkEnd) {
-      uintptr_t chunk = mapChunk();
-      if (chunk != 0) {
-        chunkNext = chunk;
-        chunkEnd = chunk + chunkBytes;
-      }
+    if (pageRangeBase == 0) {
+      pageNext = reserveRange(pageRangeBytes, pageBytes);
+      __atomic_store_n(&pageRangeBase, pageNext, __ATOMIC_RELAXED);
     }
 
     void *page = nullptr;
-    if (chunkNext != chunkEnd) {
-      page = reinterpret_cast<void *>(chunkNext);
-      chunkNext += pageBytes;
+    if (freePages) {
+      page = freePages;
+      freePages = *static_cast<void **>(page);
+      // The link is the only word that a released page holds.
+      *static_cast<void **>(page) = nullptr;
+    } else if (pageRangeBase != 0 && pageNext < pageRangeBase + pageRangeBytes) {
+      page = reinterpret_cast<void *>(pageNext);
+      pageNext += pageBytes;
     }
 
     pthread_mutex_unlock(&pageLock);
@@ -178,8 +218,14 @@ namespace alaska::alloc {
   }
 
 
-  void releasePage(void *page) { munmap(page, pageBytes); }
+  void releasePage(void *page) {
+    madvise(page, pageBytes, MADV_DONTNEED);
 
+    pthread_mutex_lock(&pageLock);
+    *static_cast<void **>(page) = freePages;
+    freePages = page;
+    pthread_mutex_unlock(&pageLock);
+  }
 
 
   //=========================

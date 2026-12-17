@@ -12,6 +12,7 @@
 #pragma once
 
 #include <alaska/config.h>
+#include <alaska/util/utils.h>
 #include <stdint.h>
 
 // Aligned regions back every allocator policy. A policy keeps its descriptor at the base of
@@ -23,6 +24,9 @@ namespace alaska::alloc {
 
   // An object page holds the slots of one policy.
   inline constexpr uintptr_t pageBytes = 64UL << 10;
+
+  // The virtual size of the range that object pages come from. Demand paging commits memory.
+  inline constexpr uintptr_t pageRangeBytes = 32UL << 30;
 
   // Mappings in [slabBase, slabLimit) encode to handles with top bits 10. See
   // alaska::Mapping::to_handle and alaska::Mapping::is_handle_slow.
@@ -38,8 +42,13 @@ namespace alaska::alloc {
   }
 
 
-  // Reserve one zeroed slab in the encodable range. The first call maps the whole range without
-  // committing memory. Returns null when the range is full or another mapping uses part of it.
+  // Map `bytes` of address space aligned to `alignment`, without committing memory. Returns 0
+  // when the system has no address space left.
+  uintptr_t reserveRange(uintptr_t bytes, uintptr_t alignment);
+
+  // Reserve one zeroed slab in the encodable range. The first call maps the whole range: from
+  // the Yukon kernel module's /dev/alaska when it exists, otherwise anonymous memory. Returns
+  // null when the range is full or another mapping uses part of it.
   void *reserveSlab();
 
   // Give a slab's memory back to the system. The range stays mapped. No mapping in the slab may
@@ -49,12 +58,26 @@ namespace alaska::alloc {
   // True if `address` is inside a slab that reserveSlab returned and releaseSlab did not free.
   bool isReservedSlab(uintptr_t address);
 
-  // Reserve one zeroed object page, aligned to pageBytes. Returns null when the system is out
-  // of memory.
+  // The descriptor of /dev/alaska when it backs the slab range, or -1.
+  int handleTableDescriptor();
+
+  // Reserve one zeroed object page, aligned to pageBytes, from the page range. Returns null
+  // when the range is full.
   void *reservePage();
 
-  // Give an object page back to the system. No slot in it may be live.
+  // Give an object page's memory back to the system and keep the page for reuse. No slot in
+  // it may be live.
   void releasePage(void *page);
+
+  // The start of the page range, or 0 before the first page reservation. Only reservePage
+  // writes it, once.
+  inline uintptr_t pageRangeBase = 0;
+
+  // True if `address` is inside the page range, whether or not its page is in use.
+  ALASKA_INLINE inline bool isPageAddress(uintptr_t address) {
+    uintptr_t base = __atomic_load_n(&pageRangeBase, __ATOMIC_RELAXED);
+    return address - base < pageRangeBytes && base != 0;
+  }
 
   // A new owner token: nonzero and never returned before. A cache's per-thread state takes one
   // when it first reserves a region and stores it in each region it reserves. The token moves

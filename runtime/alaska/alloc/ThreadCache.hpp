@@ -29,7 +29,7 @@ namespace alaska::alloc {
   //
   // Objects must provide:
   //   static bool fits(size_t), static size_t sizeClass(size_t), static size_t classSize(...),
-  //   static size_t usableSize(const void *data);
+  //   static size_t usableSize(const void *data), static MappingSlot *mappingOf(void *data);
   //   Local::tryAllocate, Local::refill, Local::tryRelease, Local::releaseSlow,
   //   Local::releaseStorage.
   //
@@ -76,16 +76,26 @@ namespace alaska::alloc {
     }
 
 
+    // Allocate an object as `alloc` does and return its address instead of its handle. The
+    // object still has a mapping, so the allocator does the same work in both modes.
+    ALASKA_INLINE void *allocObject(size_t size) {
+      void *handle = alloc(size);
+      if (!handle) [[unlikely]] {
+        return nullptr;
+      }
+      return MappingSlot::from(handle)->mapping.get_pointer();
+    }
+
+
     // Free the object behind a live base handle. Any thread cache can free any handle.
     ALASKA_INLINE void free(void *handle) {
       auto *mapping = MappingSlot::from(handle);
-      void *data = mapping->mapping.get_pointer();
-
-      if (!objects.tryRelease(data)) [[unlikely]] {
-        return freeSlow(data, mapping);
-      }
-      handles.release(mapping);
+      release(mapping->mapping.get_pointer(), mapping);
     }
+
+
+    // Free the object at `data`, which allocObject returned. Any thread cache can free it.
+    ALASKA_INLINE void freeObject(void *data) { release(data, Objects::mappingOf(data)); }
 
 
     // Unmap all storage of this cache. Call only after every object it allocated is free and
@@ -97,6 +107,14 @@ namespace alaska::alloc {
 
 
    private:
+    ALASKA_INLINE void release(void *data, MappingSlot *mapping) {
+      if (!objects.tryRelease(data)) [[unlikely]] {
+        return freeSlow(data, mapping);
+      }
+      handles.release(mapping);
+    }
+
+
     // Store the object address in the mapping, invalidate stale HTLB entries for the handle,
     // and return the base handle.
     ALASKA_INLINE static void *publish(MappingSlot *mapping, void *data) {

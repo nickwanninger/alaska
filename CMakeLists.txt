@@ -49,6 +49,15 @@ alaska_switch(ALASKA_FAULT_LOG         OFF)
 alaska_option(ALASKA_YUKON_INVAL 0)
 
 alaska_option(ALASKA_SIZE_BITS 32)
+
+# The page layout of the template allocator: sized (a header before each object) or packed
+# (one header array at the start of each page). See runtime/rt/Allocator.hpp.
+alaska_option_nodef(ALASKA_PAGE_LAYOUT sized)
+if(ALASKA_PAGE_LAYOUT STREQUAL "packed")
+  add_compile_definitions(ALASKA_PAGE_LAYOUT_PACKED=1)
+elseif(NOT ALASKA_PAGE_LAYOUT STREQUAL "sized")
+  message(FATAL_ERROR "ALASKA_PAGE_LAYOUT must be sized or packed")
+endif()
 alaska_option(CMAKE_BUILD_TYPE Release)
 alaska_option_nodef(ALASKA_ENABLE_COMPONENTS "compiler;compiler-rts")
 
