@@ -19,4 +19,9 @@ using YukonAllocator =
     alaska::alloc::Allocator<alaska::RuntimeCache,
                              alaska::alloc::LargeHeap<alaska::alloc::LibcForeign>>;
 
+#if defined(__riscv) && !defined(ALASKA_YUKON_NO_HARDWARE)
+#define YUKON_HFAULT 1
+#include "./hfault.h"
+#endif
+
 #include "./shared.h"

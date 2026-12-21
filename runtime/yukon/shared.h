@@ -11,7 +11,8 @@
 
 // The parts of yukon and yukon_stub that do not depend on the allocation mode: the libc entry
 // points, the region-of-interest markers, and the fault handler. Include this file once, after
-// defining `YukonAllocator`.
+// defining `YukonAllocator`. With YUKON_HFAULT defined, include hfault.h first: the region of
+// interest then runs the handle fault injector, and the fault handler fixes injected faults.
 
 #pragma once
 
@@ -72,6 +73,9 @@ extern "C" PUBLIC void yukon_change_roi(int roi_enabled) {
     roi_start_cycles = read_cycles();
     alaska::printf("YUKON_START_CRITICAL=%zu\n", roi_start_cycles);
     in_roi = 1;
+#ifdef YUKON_HFAULT
+    yukon_hfault::start();
+#endif
     return;
   }
 
@@ -80,6 +84,9 @@ extern "C" PUBLIC void yukon_change_roi(int roi_enabled) {
   }
   uint64_t end_insts = read_instret();
   uint64_t end_cycles = read_cycles();
+#ifdef YUKON_HFAULT
+  yukon_hfault::stop();
+#endif
   alaska::printf("YUKON_END_CRITICAL=%zu\n", end_cycles);
   alaska::printf("YUKON_ROI_CYCLES=%zu\n", end_cycles - roi_start_cycles);
   alaska::printf("YUKON_ROI_INSTRET=%zu\n", end_insts - roi_start_insts);
@@ -100,6 +107,10 @@ extern "C" PUBLIC void yukon_enable_printing(int) {}
 
 // Print the faulting address, the program counter and the address map, then exit.
 static void yukon_fault_handler(int sig, siginfo_t *info, void *context) {
+#ifdef YUKON_HFAULT
+  // An injected handle fault: the mapping is valid again, so return to the access.
+  if (sig == SIGSEGV && yukon_hfault::fixFromSignal(info)) return;
+#endif
   alaska::printf("YUKON: fault %d at address: %p\n", sig, info->si_addr);
 #if defined(__riscv)
   auto *uc = static_cast<ucontext_t *>(context);
