@@ -69,13 +69,14 @@ static uint64_t roi_start_cycles = 0;
 // Benchmarks find this with dlsym and call it at the start and end of their measured region.
 extern "C" PUBLIC void yukon_change_roi(int roi_enabled) {
   if (roi_enabled) {
+#ifdef YUKON_HFAULT
+    // The setup (device, ioctls, thread) prints to the console: keep it out of the region.
+    yukon_hfault::start();
+#endif
     roi_start_insts = read_instret();
     roi_start_cycles = read_cycles();
     alaska::printf("YUKON_START_CRITICAL=%zu\n", roi_start_cycles);
     in_roi = 1;
-#ifdef YUKON_HFAULT
-    yukon_hfault::start();
-#endif
     return;
   }
 
