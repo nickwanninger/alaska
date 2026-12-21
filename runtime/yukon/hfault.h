@@ -9,12 +9,17 @@
  * and modify it as specified in the file "LICENSE".
  */
 
-// Handle fault injection, for libyukon only. An injector thread marks random live mappings
-// invalid (HTE bit 63) and invalidates their HIDs in the HTLB, so the next access to each one
-// is a handle fault. The fault handler clears the bit, invalidates the HID again and returns to
-// the access, which runs again.
+// Handle fault injection, for libyukon only. Live mappings are marked invalid (HTE bit 63) and
+// their HIDs invalidated in the HTLB, so the next access to each one is a handle fault. The
+// fault handler clears the bit, invalidates the HID again and returns to the access, which runs
+// again. Two ways to mark, which can be combined:
+//   mark_pct=P  at the start of the region, mark each live mapping with probability P percent.
+//               Each marked mapping faults on its first access in the region.
+//   period_us, batch  an injector thread marks `batch` random live mappings every `period_us`
+//               during the region. This is the default when mark_pct is not given.
 //
-// YUKON_HFAULT=route=R,period_us=P,batch=B,seed=S turns it on (any key can be left out):
+// YUKON_HFAULT=route=R,mark_pct=P,period_us=P,batch=B,seed=S turns it on (any key can be left
+// out):
 //   route=kbe  the thread that starts the region of interest gets the faults as kernel bypass
 //              exceptions (/dev/kernel-bypass); other threads get SIGSEGV.
 //   route=sig  every thread gets SIGSEGV.
@@ -23,6 +28,7 @@
 //   period_us  the injector sleeps this long between rounds (default 1000).
 //   batch      mappings that each round marks (default 1).
 //   seed       seed of the random choice of mappings (default 1).
+//   mark_pct   percent of the live mappings to mark at the start of the region (0 to 100).
 //
 // The injector runs only inside the region of interest (yukon_change_roi). At its end the
 // library clears the bit in every mapping that is still marked, and prints YUKON_HFAULT_*
@@ -121,6 +127,8 @@ namespace yukon_hfault {
     uint64_t periodUs = 1000;
     uint64_t batch = 1;
     uint64_t seed = 1;
+    double markPct = -1;  // negative: no marking at the start
+    bool thread = true;   // run the injector thread
   };
 
   static Config config;
@@ -146,6 +154,7 @@ namespace yukon_hfault {
     strncpy(buffer, spec, sizeof(buffer) - 1);
     buffer[sizeof(buffer) - 1] = '\0';
 
+    bool threadKey = false;
     char *save = nullptr;
     for (char *item = strtok_r(buffer, ",", &save); item; item = strtok_r(nullptr, ",", &save)) {
       char *value = strchr(item, '=');
@@ -164,8 +173,16 @@ namespace yukon_hfault {
         }
       } else if (strcmp(item, "period_us") == 0) {
         out.periodUs = strtoull(value, nullptr, 0);
+        threadKey = true;
       } else if (strcmp(item, "batch") == 0) {
         out.batch = strtoull(value, nullptr, 0);
+        threadKey = true;
+      } else if (strcmp(item, "mark_pct") == 0) {
+        out.markPct = strtod(value, nullptr);
+        if (!(out.markPct >= 0 && out.markPct <= 100)) {
+          alaska::printf("YUKON_HFAULT: mark_pct must be in [0, 100]\n");
+          exit(2);
+        }
       } else if (strcmp(item, "seed") == 0) {
         out.seed = strtoull(value, nullptr, 0);
       } else {
@@ -174,6 +191,7 @@ namespace yukon_hfault {
       }
     }
     if (out.route == Route::Off) out.route = Route::Kbe;
+    out.thread = out.markPct < 0 || threadKey;
     if (out.periodUs == 0 || out.batch == 0) {
       alaska::printf("YUKON_HFAULT: period_us and batch must be > 0\n");
       exit(2);
@@ -220,6 +238,45 @@ namespace yukon_hfault {
       return true;
     }
     return false;
+  }
+
+
+  static uint64_t live = 0;
+  static uint64_t markedAtStart = 0;
+  static bool active = false;
+
+
+  // Mark each live mapping with probability config.markPct percent (dry: select it but do not
+  // set the bit), and invalidate each selected HID. The program is in the middle of its run,
+  // so a mapping can change between the load and the CAS; the CAS then skips it.
+  static void markAtStart(void) {
+    using namespace alaska::alloc;
+    constexpr uintptr_t slots = slabBytes / sizeof(MappingSlot);
+    constexpr uintptr_t first = (sizeof(Slab) + sizeof(MappingSlot) - 1) / sizeof(MappingSlot);
+    const uint64_t threshold = (uint64_t)(config.markPct * 10000.0 + 0.5);  // of 1000000
+    uint64_t state = config.seed ? config.seed : 1;
+
+    uintptr_t slabs = slabHighWater();
+    for (uintptr_t i = 0; i < slabs; i++) {
+      uintptr_t slab = slabBase + i * slabBytes;
+      if (!isReservedSlab(slab)) continue;
+      for (uintptr_t s = first; s < slots; s++) {
+        uintptr_t address = slab + s * sizeof(MappingSlot);
+        auto *word = reinterpret_cast<uint64_t *>(address);
+        uint64_t value = __atomic_load_n(word, __ATOMIC_RELAXED);
+        if (value == 0 || (value & YUKON_HTE_INVALID) != 0) continue;
+        if ((value & ~(slabBytes - 1)) == slab) continue;  // free
+        live++;
+        if (nextRandom(state) % 1000000 >= threshold) continue;
+        uint64_t marked = config.route == Route::Dry ? value : (value | YUKON_HTE_INVALID);
+        if (!__atomic_compare_exchange_n(word, &value, marked, false, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_RELAXED)) {
+          continue;
+        }
+        reinterpret_cast<alaska::Mapping *>(address)->invalidate();
+        markedAtStart++;
+      }
+    }
   }
 
 
@@ -317,6 +374,9 @@ namespace yukon_hfault {
       kbeDelegate(1);
     }
 
+    if (config.markPct >= 0) markAtStart();
+    active = true;
+    if (!config.thread) return;
     __atomic_store_n(&running, 1, __ATOMIC_RELEASE);
     if (pthread_create(&injector, nullptr, injectorMain, nullptr) != 0) {
       alaska::printf("YUKON_HFAULT: cannot start the injector thread\n");
@@ -327,9 +387,12 @@ namespace yukon_hfault {
 
   // Stop the injector at the end of the region of interest and print the counters.
   static void stop(void) {
-    if (config.route == Route::Off || !__atomic_load_n(&running, __ATOMIC_ACQUIRE)) return;
-    __atomic_store_n(&running, 0, __ATOMIC_RELEASE);
-    pthread_join(injector, nullptr);
+    if (config.route == Route::Off || !active) return;
+    active = false;
+    if (config.thread) {
+      __atomic_store_n(&running, 0, __ATOMIC_RELEASE);
+      pthread_join(injector, nullptr);
+    }
     if (config.route == Route::Kbe) {
       kbeDelegate(0);
     }
@@ -340,6 +403,9 @@ namespace yukon_hfault {
     alaska::printf("YUKON_HFAULT_PERIOD_US=%lu\n", config.periodUs);
     alaska::printf("YUKON_HFAULT_BATCH=%lu\n", config.batch);
     alaska::printf("YUKON_HFAULT_SEED=%lu\n", config.seed);
+    alaska::printf("YUKON_HFAULT_MARK_PCT=%g\n", config.markPct);
+    alaska::printf("YUKON_HFAULT_LIVE=%lu\n", live);
+    alaska::printf("YUKON_HFAULT_MARKED_AT_START=%lu\n", markedAtStart);
     alaska::printf("YUKON_HFAULT_ROUNDS=%lu\n", rounds);
     alaska::printf("YUKON_HFAULT_INJECTED=%lu\n", injected);
     alaska::printf("YUKON_HFAULT_MISSES=%lu\n", misses);
