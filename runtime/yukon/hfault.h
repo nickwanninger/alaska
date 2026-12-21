@@ -25,7 +25,10 @@
 //   seed       seed of the random choice of mappings (default 1).
 //
 // The injector runs only inside the region of interest (yukon_change_roi). At its end the
-// library prints YUKON_HFAULT_* counters.
+// library clears the bit in every mapping that is still marked, and prints YUKON_HFAULT_*
+// counters. The program can install its own SIGSEGV handler after this library loads, so the
+// start of the region installs the handler again. For a fault that it did not inject, the
+// handler puts the previous action back and returns: the access faults again and goes there.
 
 #pragma once
 
@@ -130,6 +133,8 @@ namespace yukon_hfault {
   static uint64_t injected = 0;
   static uint64_t misses = 0;
   static volatile uint64_t signalFaults = 0;
+  static uint64_t cleared = 0;
+  static struct sigaction previousAction;
 
 
   // Parse YUKON_HFAULT. Returns false if it is not set; exits on a bad value.
@@ -256,6 +261,33 @@ namespace yukon_hfault {
   }
 
 
+  static void signalHandler(int sig, siginfo_t *info, void *) {
+    if (fixFromSignal(info)) return;
+    sigaction(sig, &previousAction, nullptr);
+  }
+
+
+  // Clear the bit in every mapping that is still marked, and invalidate it.
+  static void clearMarked(void) {
+    using namespace alaska::alloc;
+    constexpr uintptr_t slots = slabBytes / sizeof(MappingSlot);
+    uintptr_t slabs = slabHighWater();
+    for (uintptr_t i = 0; i < slabs; i++) {
+      uintptr_t slab = slabBase + i * slabBytes;
+      if (!isReservedSlab(slab)) continue;
+      for (uintptr_t s = 0; s < slots; s++) {
+        uintptr_t address = slab + s * sizeof(MappingSlot);
+        auto *word = reinterpret_cast<uint64_t *>(address);
+        if ((__atomic_load_n(word, __ATOMIC_RELAXED) & YUKON_HTE_INVALID) == 0) continue;
+        if (__atomic_fetch_and(word, ~YUKON_HTE_INVALID, __ATOMIC_ACQ_REL) & YUKON_HTE_INVALID) {
+          reinterpret_cast<alaska::Mapping *>(address)->invalidate();
+          cleared++;
+        }
+      }
+    }
+  }
+
+
   static void kbeDelegate(int on) {
     struct yukon_kbe_delegate delegate = {(uint32_t)on, 1UL << YUKON_CAUSE_HANDLE_FAULT};
     if (ioctl(kbeDevice, YUKON_KBE_DELEGATE, &delegate) != 0) {
@@ -268,6 +300,12 @@ namespace yukon_hfault {
   // Start the injector at the start of the region of interest.
   static void start(void) {
     if (!parse(config)) return;
+
+    struct sigaction action = {};
+    action.sa_sigaction = signalHandler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &action, &previousAction);
 
     if (config.route == Route::Kbe) {
       kbeDevice = open("/dev/kernel-bypass", O_RDWR);
@@ -295,6 +333,7 @@ namespace yukon_hfault {
     if (config.route == Route::Kbe) {
       kbeDelegate(0);
     }
+    clearMarked();
 
     static const char *const names[] = {"off", "kbe", "sig", "dry"};
     alaska::printf("YUKON_HFAULT_ROUTE=%s\n", names[(int)config.route]);
@@ -306,6 +345,7 @@ namespace yukon_hfault {
     alaska::printf("YUKON_HFAULT_MISSES=%lu\n", misses);
     alaska::printf("YUKON_HFAULT_KBE_FAULTS=%lu\n", yukon_hfault_kbe_faults);
     alaska::printf("YUKON_HFAULT_SIG_FAULTS=%lu\n", signalFaults);
+    alaska::printf("YUKON_HFAULT_CLEARED=%lu\n", cleared);
   }
 
 }  // namespace yukon_hfault
