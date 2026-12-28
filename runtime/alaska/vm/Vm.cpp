@@ -109,6 +109,9 @@ namespace alaska::vm {
     uint64_t evictCycles;
     uint64_t swapInCycles;
     uint64_t compactCycles;
+    uint64_t gatherCycles;  // part of evictCycles: cohort formation (the pointer walk)
+    uint64_t writeCycles;   // part of evictCycles: copy and compression into the record
+    uint64_t readCycles;    // part of swapInCycles: decompression
   };
 
   static inline uint64_t now() {
@@ -700,7 +703,9 @@ namespace alaska::vm {
 
   static void swapOut(uint64_t *victim) {
     uint64_t *values = cohortValues;
+    uint64_t gatherStart = now();
     gather(cohort, victim);
+    stats.gatherCycles += now() - gatherStart;
 
     uint32_t kept = 0;
     for (uint32_t i = 0; i < cohort.count; i++) {
@@ -734,7 +739,9 @@ namespace alaska::vm {
       return;
     }
 
+    uint64_t writeStart = now();
     Record *record = writeRecord(cohort, values);
+    stats.writeCycles += now() - writeStart;
     uint32_t id = newRecordId(record);
     uint64_t out = outValue(id);
 
@@ -838,7 +845,9 @@ namespace alaska::vm {
   static void swapIn(uint64_t *faulting, uint32_t id) {
     uint64_t start = now();
     Record *record = recordTable[id];
+    uint64_t readStart = now();
     const char *image = readRecord(record);
+    stats.readCycles += now() - readStart;
 
     auto &local = cache();
     alaska::RuntimeCache::OwnerPolicy::attach(local);
@@ -1352,6 +1361,9 @@ namespace alaska::vm {
     VM_PRINT("EVICT_CYCLES", evictCycles);
     VM_PRINT("SWAP_IN_CYCLES", swapInCycles);
     VM_PRINT("COMPACT_CYCLES", compactCycles);
+    VM_PRINT("GATHER_CYCLES", gatherCycles);
+    VM_PRINT("WRITE_CYCLES", writeCycles);
+    VM_PRINT("READ_CYCLES", readCycles);
 #undef VM_PRINT
 
     static const char *const cohorts[] = {"object", "page", "reach"};
