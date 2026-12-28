@@ -1,0 +1,997 @@
+/*
+ * This file is part of the Alaska Handle-Based Memory Management System
+ *
+ * Copyright (c) 2026, Nick Wanninger <ncw@u.northwestern.edu>
+ * Copyright (c) 2026, The Constellation Project
+ * All rights reserved.
+ *
+ * This is free software.  You are permitted to use, redistribute,
+ * and modify it as specified in the file "LICENSE".
+ */
+
+// The Svalbard VM. Vm.hpp describes the handle states and the CLOCK hand. This file has four
+// parts, in the order that an eviction uses them:
+//
+//   1. Handle table access: HTE addresses, liveness, the hand.
+//   2. Cohorts: which objects leave together with a victim.
+//   3. The store: records of cohort bytes, copied or compressed.
+//   4. Swap out, swap in, and the entry points (allocator hooks and faults).
+//
+// One lock serializes all work that changes the store or moves bytes. A minor fault does not
+// take the lock: it clears the invalid bit with a CAS, and a swap-out that races with it sees
+// its CAS fail and keeps the object resident.
+
+#include <alaska/vm/Vm.hpp>
+
+#include <alaska/alloc/Region.hpp>
+#include <alaska/compression/lz4.h>
+#include <alaska/util/Logger.hpp>
+#include <rt/Allocator.hpp>
+
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+extern "C" void *__libc_malloc(size_t size);
+extern "C" void __libc_free(void *pointer);
+
+namespace alaska::vm {
+
+  using alloc::MappingSlot;
+  using Objects = alaska::RuntimeObjects;
+
+  bool active = false;
+
+
+
+  //=========================
+  // Configuration and counters
+  //=========================
+
+  enum class CohortKind { Object, Page, Reach };
+  enum class StoreKind { Copy, Lz4 };
+
+  // The keys of ALASKA_VM / YUKON_VM.
+  struct Config {
+    // budget_kb: the limit on the bytes of resident objects (slot sizes). 0 turns the VM off.
+    uint64_t budgetBytes = 0;
+    // low_pct: an eviction stops when the resident bytes are at this percent of the budget.
+    uint64_t lowPercent = 95;
+    // cohort=object | page | reach:N
+    CohortKind cohort = CohortKind::Reach;
+    uint32_t cohortMax = 16;
+    // store=copy | lz4
+    StoreKind store = StoreKind::Lz4;
+    // prefetch=cold | hot: the state of the objects that a swap-in brings with the faulting
+    // one. Cold costs a minor fault on first use and shows which prefetches the program uses.
+    bool prefetchCold = true;
+  };
+
+  // Event counters. Only the thread that holds the lock writes them, except the minor fault
+  // counters, which use atomic adds.
+  struct Stats {
+    uint64_t minorFaults;
+    uint64_t prefetchUsed;  // minor faults on objects that a swap-in prefetched
+    uint64_t majorFaults;
+    uint64_t handSteps;
+    uint64_t coldMarks;  // hot handles that the hand made cold
+    uint64_t evictFailures;
+    uint64_t recordsOut;
+    uint64_t objectsOut;
+    uint64_t bytesOut;
+    uint64_t storedBytesOut;
+    uint64_t staleMembers;  // members that the program touched during their swap-out
+    uint64_t objectsIn;
+    uint64_t bytesIn;
+    uint64_t prefetched;  // objects that a swap-in brought besides the faulting one
+    uint64_t outFrees;    // frees of out objects, without a swap-in
+    uint64_t explicitSwapIns;
+  };
+
+  static Config config;
+  static Stats stats;
+  static Stats marked;
+
+  // Gauges.
+  static int64_t residentBytes = 0;  // atomic
+  static uint64_t storeBytes = 0;
+  static uint64_t storePeak = 0;
+  static uint64_t recordsLive = 0;
+
+
+  static bool parseConfig(const char *spec) {
+    char buffer[256];
+    strncpy(buffer, spec, sizeof(buffer) - 1);
+    buffer[sizeof(buffer) - 1] = '\0';
+
+    char *save = nullptr;
+    for (char *item = strtok_r(buffer, ",", &save); item; item = strtok_r(nullptr, ",", &save)) {
+      char *value = strchr(item, '=');
+      if (value == nullptr) {
+        alaska::printf("VM: '%s' has no value\n", item);
+        return false;
+      }
+      *value++ = '\0';
+
+      if (strcmp(item, "budget_kb") == 0) {
+        config.budgetBytes = strtoull(value, nullptr, 0) * 1024;
+      } else if (strcmp(item, "low_pct") == 0) {
+        config.lowPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "cohort") == 0) {
+        if (strcmp(value, "object") == 0) {
+          config.cohort = CohortKind::Object;
+        } else if (strcmp(value, "page") == 0) {
+          config.cohort = CohortKind::Page;
+        } else if (strncmp(value, "reach:", 6) == 0) {
+          config.cohort = CohortKind::Reach;
+          config.cohortMax = strtoul(value + 6, nullptr, 0);
+        } else {
+          alaska::printf("VM: unknown cohort '%s'\n", value);
+          return false;
+        }
+      } else if (strcmp(item, "store") == 0) {
+        if (strcmp(value, "copy") == 0) {
+          config.store = StoreKind::Copy;
+        } else if (strcmp(value, "lz4") == 0) {
+          config.store = StoreKind::Lz4;
+        } else {
+          alaska::printf("VM: unknown store '%s'\n", value);
+          return false;
+        }
+      } else if (strcmp(item, "prefetch") == 0) {
+        config.prefetchCold = strcmp(value, "cold") == 0;
+      } else {
+        alaska::printf("VM: unknown key '%s'\n", item);
+        return false;
+      }
+    }
+    return true;
+  }
+
+
+
+  //=========================
+  // The lock
+  //=========================
+
+  // A spin lock that yields. The holder never faults (the VM does not access memory through
+  // handles), so a fault in the holder is a bug: handleFault refuses it instead of deadlocking.
+  static int lockWord = 0;
+  static __thread bool holding = false;
+
+  static void lock() {
+    while (__atomic_exchange_n(&lockWord, 1, __ATOMIC_ACQUIRE) != 0) {
+      sched_yield();
+    }
+    holding = true;
+  }
+
+
+  static void unlock() {
+    holding = false;
+    __atomic_store_n(&lockWord, 0, __ATOMIC_RELEASE);
+  }
+
+
+  [[noreturn]] static void fatal(const char *message) {
+    alaska::printf("VM: %s\n", message);
+    abort();
+  }
+
+
+
+  //=========================
+  // Handle table access
+  //=========================
+
+  // The first entry of a slab that is a handle (the slab descriptor occupies the entries before
+  // it).
+  static constexpr uint64_t firstEntry =
+      (sizeof(alloc::Slab) + sizeof(MappingSlot) - 1) / sizeof(MappingSlot);
+  static constexpr uint64_t entriesPerSlab = alloc::slabBytes / sizeof(MappingSlot);
+
+
+  static uint64_t *hteOf(uint64_t hid) {
+    return reinterpret_cast<uint64_t *>(alloc::slabBase + (hid << ALASKA_SQUEEZE_BITS));
+  }
+
+
+  static uint64_t hidOf(const void *hte) {
+    return (reinterpret_cast<uintptr_t>(hte) - alloc::slabBase) >> ALASKA_SQUEEZE_BITS;
+  }
+
+
+  static uint64_t load(uint64_t *hte) { return __atomic_load_n(hte, __ATOMIC_ACQUIRE); }
+
+
+  static bool swap(uint64_t *hte, uint64_t expected, uint64_t desired) {
+    return __atomic_compare_exchange_n(hte, &expected, desired, false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_RELAXED);
+  }
+
+
+  // Drop the HID from the HTLB after a change of its HTE.
+  static void invalidate(uint64_t *hte) { reinterpret_cast<alaska::Mapping *>(hte)->invalidate(); }
+
+
+  // True if `value`, read from `hte`, is a live mapping. A free entry is zero or links to an
+  // entry of its own slab.
+  static bool isLive(const uint64_t *hte, uint64_t value) {
+    if (value == 0) {
+      return false;
+    }
+    uintptr_t slab = reinterpret_cast<uintptr_t>(hte) & ~(alloc::slabBytes - 1);
+    return (value & ~(alloc::slabBytes - 1)) != slab;
+  }
+
+
+  static void *addressOf(uint64_t value) {
+    return reinterpret_cast<void *>(value & HTE_MASK_POINTER);
+  }
+
+
+  // The HTE that a word of object memory names, or null if the word is not a live handle.
+  static uint64_t *hteOfWord(uint64_t word) {
+    if (!alaska::Mapping::is_handle_slow(reinterpret_cast<void *>(word))) {
+      return nullptr;
+    }
+    // The offset bits of the handle land in the low bits of the mapping address.
+    uintptr_t address = reinterpret_cast<uintptr_t>(
+                            alaska::Mapping::from_handle_safe(reinterpret_cast<void *>(word))) &
+                        ~(sizeof(MappingSlot) - 1);
+    if (!alloc::isReservedSlab(address) || address % alloc::slabBytes < sizeof(alloc::Slab)) {
+      return nullptr;
+    }
+    auto *hte = reinterpret_cast<uint64_t *>(address);
+    return isLive(hte, load(hte)) ? hte : nullptr;
+  }
+
+
+  // The CLOCK hand: the next HID to visit.
+  static uint64_t hand = 0;
+
+  // Advance the hand by one entry. Returns the HTE of the entry it passes, or null if that
+  // entry is a slab descriptor or in a slab that is not reserved.
+  static uint64_t *advanceHand() {
+    uint64_t slabs = alloc::slabHighWater();
+    if (slabs == 0) {
+      return nullptr;
+    }
+
+    uint64_t hid = hand;
+    hand = (hand + 1) % (slabs * entriesPerSlab);
+
+    if (hid % entriesPerSlab < firstEntry) {
+      return nullptr;
+    }
+    auto *hte = hteOf(hid);
+    if (!alloc::isReservedSlab(reinterpret_cast<uintptr_t>(hte))) {
+      return nullptr;
+    }
+    return hte;
+  }
+
+
+
+  //=========================
+  // Cohorts
+  //=========================
+
+  static constexpr uint32_t maxMembers = 512;
+  static constexpr uint64_t maxCohortBytes = 256 * 1024;
+
+  // The objects that leave together. The victim is always the first member.
+  struct Cohort {
+    uint32_t count;
+    uint64_t bytes;
+    uint64_t *members[maxMembers];
+
+    bool contains(uint64_t *hte) const {
+      for (uint32_t i = 0; i < count; i++) {
+        if (members[i] == hte) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // Add a resident object. Returns false if the cohort is full.
+    bool add(uint64_t *hte, uint64_t value) {
+      size_t size = Objects::usableSize(addressOf(value));
+      if (count == maxMembers || bytes + size > maxCohortBytes) {
+        return false;
+      }
+      members[count++] = hte;
+      bytes += size;
+      return true;
+    }
+  };
+
+
+  // cohort=page: every live object that starts in the 4 KB of address space around the victim,
+  // hot or cold. This is the unit of kernel paging. It needs the SizedPage layout, which keeps
+  // the reverse mapping in a header before each object.
+  static void gatherPage(Cohort &cohort, uint64_t *victim) {
+#if defined(ALASKA_PAGE_LAYOUT_PACKED)
+    (void)cohort;
+    (void)victim;
+    fatal("cohort=page needs the sized page layout");
+#else
+    auto data = reinterpret_cast<uintptr_t>(addressOf(load(victim)));
+    auto *page = alloc::SizedPage::of(reinterpret_cast<void *>(data));
+    uintptr_t stride = alloc::SizedPage::stride(page->sizeClass);
+    uintptr_t low = data & ~uintptr_t(4095);
+    uintptr_t high = low + 4096;
+
+    for (uintptr_t slot = uintptr_t(page) + alloc::SizedPage::firstSlot; slot < page->cursor;
+         slot += stride) {
+      uintptr_t object = slot + sizeof(alloc::Slot);
+      if (object < low) {
+        continue;
+      }
+      if (object >= high) {
+        break;
+      }
+
+      // A live slot names its mapping, and the mapping names the slot. A free slot links to
+      // another slot of the page, or holds null.
+      auto owner = reinterpret_cast<uintptr_t>(reinterpret_cast<alloc::Slot *>(slot)->owner);
+      if (!alloc::isReservedSlab(owner) || owner % sizeof(MappingSlot) != 0) {
+        continue;
+      }
+      auto *hte = reinterpret_cast<uint64_t *>(owner);
+      uint64_t value = load(hte);
+      if (!isLive(hte, value) || reinterpret_cast<uintptr_t>(addressOf(value)) != object) {
+        continue;
+      }
+      if (hte != victim && !cohort.add(hte, value)) {
+        return;
+      }
+    }
+#endif
+  }
+
+
+  // cohort=reach:N: a breadth-first walk from the victim through the handles in object
+  // contents. Cold objects join, up to N members; the walk passes through hot objects to reach
+  // the cold objects behind them. Out objects have no bytes to walk. The walk visits at most
+  // 4N objects.
+  static void gatherReach(Cohort &cohort, uint64_t *victim) {
+    static uint64_t *visited[4 * maxMembers];
+    uint32_t limit = 4 * config.cohortMax;
+    if (limit > 4 * maxMembers) {
+      limit = 4 * maxMembers;
+    }
+
+    uint32_t seen = 0;
+    visited[seen++] = victim;
+
+    for (uint32_t next = 0; next < seen; next++) {
+      uint64_t value = load(visited[next]);
+      if (!isLive(visited[next], value) || stateOf(value) == State::Out) {
+        continue;
+      }
+
+      auto *words = static_cast<uint64_t *>(addressOf(value));
+      size_t count = Objects::usableSize(words) / sizeof(uint64_t);
+      for (size_t i = 0; i < count && seen < limit; i++) {
+        uint64_t *hte = hteOfWord(words[i]);
+        if (hte == nullptr) {
+          continue;
+        }
+
+        bool known = false;
+        for (uint32_t j = 0; j < seen; j++) {
+          if (visited[j] == hte) {
+            known = true;
+            break;
+          }
+        }
+        if (known) {
+          continue;
+        }
+        visited[seen++] = hte;
+
+        uint64_t found = load(hte);
+        if (stateOf(found) == State::Cold && cohort.count < config.cohortMax) {
+          cohort.add(hte, found);
+        }
+      }
+    }
+  }
+
+
+  static void gather(Cohort &cohort, uint64_t *victim) {
+    cohort.count = 0;
+    cohort.bytes = 0;
+    cohort.add(victim, load(victim));
+
+    switch (config.cohort) {
+      case CohortKind::Object:
+        break;
+      case CohortKind::Page:
+        gatherPage(cohort, victim);
+        break;
+      case CohortKind::Reach:
+        gatherReach(cohort, victim);
+        break;
+    }
+  }
+
+
+
+  //=========================
+  // The store
+  //=========================
+
+  // One member of a record. `live` is 0 when the program freed the member while it was out,
+  // or when the member stayed resident (a stale member).
+  struct Member {
+    uint32_t hid;
+    uint16_t sizeClass;
+    uint16_t live;
+  };
+
+  // The bytes of one cohort. The members follow the header, then the payload: the object bytes
+  // in member order, copied or compressed.
+  struct Record {
+    uint32_t count;
+    uint32_t live;
+    uint32_t rawBytes;
+    uint32_t storedBytes;
+
+    Member *members() { return reinterpret_cast<Member *>(this + 1); }
+    char *payload() { return reinterpret_cast<char *>(members() + count); }
+    size_t totalBytes() { return sizeof(Record) + count * sizeof(Member) + storedBytes; }
+  };
+
+
+  // Records have IDs. An out HTE holds guardBase + id * 16, so the fault handler finds the
+  // record from the HTE alone, and the address is in a PROT_NONE range.
+  static constexpr uint64_t maxRecords = 1UL << 24;
+  static uintptr_t guardBase = 0;
+  static Record **recordTable = nullptr;
+  static uint32_t recordNext = 1;
+  static uint32_t recordFreeHead = 0;
+
+
+  // A free table entry holds (next free ID << 1) | 1.
+  static uint32_t newRecordId(Record *record) {
+    uint32_t id;
+    if (recordFreeHead != 0) {
+      id = recordFreeHead;
+      recordFreeHead = uint32_t(reinterpret_cast<uintptr_t>(recordTable[id]) >> 1);
+    } else {
+      if (recordNext == maxRecords) {
+        fatal("the record table is full");
+      }
+      id = recordNext++;
+    }
+    recordTable[id] = record;
+    return id;
+  }
+
+
+  static void freeRecord(uint32_t id) {
+    Record *record = recordTable[id];
+    storeBytes -= record->totalBytes();
+    recordsLive--;
+    __libc_free(record);
+    recordTable[id] = reinterpret_cast<Record *>((uintptr_t(recordFreeHead) << 1) | 1);
+    recordFreeHead = id;
+  }
+
+
+  static uint64_t outValue(uint32_t id) { return hteInvalid | hteOut | (guardBase + id * 16UL); }
+
+
+  static uint32_t recordIdOf(uint64_t value) {
+    return uint32_t((reinterpret_cast<uintptr_t>(addressOf(value)) - guardBase) / 16);
+  }
+
+
+  // The member of a record for an HTE.
+  static Member *memberOf(Record *record, uint64_t *hte) {
+    uint64_t hid = hidOf(hte);
+    for (uint32_t i = 0; i < record->count; i++) {
+      if (record->members()[i].hid == hid && record->members()[i].live) {
+        return &record->members()[i];
+      }
+    }
+    return nullptr;
+  }
+
+
+  // Scratch buffers for the raw and compressed images, and the LZ4 state. Only the lock
+  // holder uses them.
+  static char rawImage[maxCohortBytes];
+  static char packedImage[LZ4_COMPRESSBOUND(maxCohortBytes)];
+  static LZ4_stream_t lz4State;
+
+
+  // Write the cohort's bytes into a new record.
+  static Record *writeRecord(Cohort &cohort, uint64_t *values) {
+    uint32_t raw = 0;
+    for (uint32_t i = 0; i < cohort.count; i++) {
+      void *data = addressOf(values[i]);
+      size_t size = Objects::usableSize(data);
+      memcpy(rawImage + raw, data, size);
+      raw += size;
+    }
+
+    const char *payload = rawImage;
+    uint32_t stored = raw;
+    if (config.store == StoreKind::Lz4) {
+      int packed =
+          LZ4_compress_fast_extState(&lz4State, rawImage, packedImage, raw, sizeof(packedImage), 1);
+      if (packed <= 0) {
+        fatal("LZ4 compression failed");
+      }
+      payload = packedImage;
+      stored = packed;
+    }
+
+    size_t total = sizeof(Record) + cohort.count * sizeof(Member) + stored;
+    auto *record = static_cast<Record *>(__libc_malloc(total));
+    if (record == nullptr) {
+      fatal("the store is out of memory");
+    }
+    record->count = cohort.count;
+    record->live = 0;
+    record->rawBytes = raw;
+    record->storedBytes = stored;
+    memcpy(record->payload(), payload, stored);
+
+    for (uint32_t i = 0; i < cohort.count; i++) {
+      size_t cls = Objects::sizeClass(Objects::usableSize(addressOf(values[i])));
+      record->members()[i] = {uint32_t(hidOf(cohort.members[i])), uint16_t(cls), 0};
+    }
+    return record;
+  }
+
+
+  // The object bytes of a record, decompressed if needed.
+  static const char *readRecord(Record *record) {
+    if (config.store == StoreKind::Copy) {
+      return record->payload();
+    }
+    int raw =
+        LZ4_decompress_safe(record->payload(), rawImage, record->storedBytes, sizeof(rawImage));
+    if (raw != int(record->rawBytes)) {
+      fatal("LZ4 decompression failed");
+    }
+    return rawImage;
+  }
+
+
+
+  //=========================
+  // Swap out and swap in
+  //=========================
+
+  static alaska::RuntimeCache &cache() { return alaska::RuntimeAllocator::local(); }
+
+
+  // Give an object slot back to its page. The mapping stays live.
+  static void releaseSlot(void *data) {
+    auto &objects = cache().objects;
+    if (!objects.tryRelease(data)) {
+      objects.releaseSlow(data);
+    }
+  }
+
+
+  // The cohort of the current swap-out and the HTE values of its members. Only the lock holder
+  // uses them.
+  static Cohort cohort;
+  static uint64_t cohortValues[maxMembers];
+
+
+  // Move the victim's cohort to the store. Every member becomes cold before the copy, so an
+  // access during the swap-out faults and its CAS wins; that member then stays resident.
+
+  static void swapOut(uint64_t *victim) {
+    uint64_t *values = cohortValues;
+    gather(cohort, victim);
+
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < cohort.count; i++) {
+      uint64_t *hte = cohort.members[i];
+      uint64_t value = load(hte);
+      if (!isLive(hte, value) || stateOf(value) == State::Out) {
+        continue;
+      }
+      if (stateOf(value) == State::Hot) {
+        uint64_t cold = value | hteInvalid;
+        if (!swap(hte, value, cold)) {
+          continue;
+        }
+        invalidate(hte);
+        value = cold;
+      }
+      cohort.members[kept] = hte;
+      values[kept] = value;
+      kept++;
+    }
+    cohort.count = kept;
+    if (kept == 0) {
+      return;
+    }
+
+    Record *record = writeRecord(cohort, values);
+    uint32_t id = newRecordId(record);
+    uint64_t out = outValue(id);
+
+    for (uint32_t i = 0; i < cohort.count; i++) {
+      uint64_t *hte = cohort.members[i];
+      if (!swap(hte, values[i], out)) {
+        stats.staleMembers++;
+        continue;
+      }
+      invalidate(hte);
+
+      void *data = addressOf(values[i]);
+      size_t size = Objects::usableSize(data);
+      releaseSlot(data);
+      __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+
+      record->members()[i].live = 1;
+      record->live++;
+      stats.objectsOut++;
+      stats.bytesOut += size;
+    }
+
+    stats.recordsOut++;
+    stats.storedBytesOut += record->storedBytes;
+    storeBytes += record->totalBytes();
+    recordsLive++;
+    if (storeBytes > storePeak) {
+      storePeak = storeBytes;
+    }
+    if (record->live == 0) {
+      freeRecord(id);
+    }
+  }
+
+
+  // Find one victim with the hand and swap out its cohort. Returns false if a full turn of the
+  // hand twice over finds no victim.
+  static bool evictOne() {
+    uint64_t limit = 2 * alloc::slabHighWater() * entriesPerSlab + 1;
+
+    for (uint64_t step = 0; step < limit; step++) {
+      stats.handSteps++;
+      uint64_t *hte = advanceHand();
+      if (hte == nullptr) {
+        continue;
+      }
+      uint64_t value = load(hte);
+      if (!isLive(hte, value)) {
+        continue;
+      }
+
+      switch (stateOf(value)) {
+        case State::Out:
+          continue;
+
+        case State::Hot:
+          if (swap(hte, value, value | hteInvalid)) {
+            invalidate(hte);
+            stats.coldMarks++;
+          }
+          continue;
+
+        case State::Cold:
+          // A prefetched object gets one turn of the hand to show that the program uses it.
+          if (value & htePrefetched) {
+            swap(hte, value, value & ~htePrefetched);
+            continue;
+          }
+          swapOut(hte);
+          return true;
+      }
+    }
+
+    stats.evictFailures++;
+    return false;
+  }
+
+
+  static int64_t lowMark() { return int64_t(config.budgetBytes * config.lowPercent / 100); }
+
+
+  // Evict until `bytes` more fit under the low mark.
+  static void makeSpace(int64_t bytes) {
+    while (__atomic_load_n(&residentBytes, __ATOMIC_RELAXED) + bytes > lowMark()) {
+      if (!evictOne()) {
+        return;
+      }
+    }
+  }
+
+
+  // Bring the record of `faulting` back. The faulting object becomes hot; the other members
+  // are prefetches and become cold or hot (config.prefetchCold).
+  static void swapIn(uint64_t *faulting, uint32_t id) {
+    Record *record = recordTable[id];
+    const char *image = readRecord(record);
+
+    auto &local = cache();
+    alaska::RuntimeCache::OwnerPolicy::attach(local);
+
+    size_t offset = 0;
+    for (uint32_t i = 0; i < record->count; i++) {
+      Member &member = record->members()[i];
+      size_t size = Objects::classSize(member.sizeClass);
+      const char *bytes = image + offset;
+      offset += size;
+      if (!member.live) {
+        continue;
+      }
+
+      uint64_t *hte = hteOf(member.hid);
+      auto *mapping = reinterpret_cast<MappingSlot *>(hte);
+      void *data = local.objects.tryAllocate(member.sizeClass, mapping);
+      if (data == nullptr) {
+        data = local.objects.refill(member.sizeClass, mapping);
+      }
+      if (data == nullptr) {
+        fatal("no memory for a swap-in");
+      }
+      memcpy(data, bytes, size);
+
+      uint64_t value = reinterpret_cast<uintptr_t>(data);
+      if (hte != faulting) {
+        stats.prefetched++;
+        if (config.prefetchCold) {
+          value |= hteInvalid | htePrefetched;
+        }
+      }
+      __atomic_store_n(hte, value, __ATOMIC_RELEASE);
+      invalidate(hte);
+
+      __atomic_fetch_add(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+      stats.objectsIn++;
+      stats.bytesIn += size;
+    }
+
+    freeRecord(id);
+  }
+
+
+
+  //=========================
+  // Entry points
+  //=========================
+
+  bool configure(const char *spec) {
+    config = Config{};
+    if (!parseConfig(spec)) {
+      return false;
+    }
+    if (config.budgetBytes == 0) {
+      active = false;
+      return true;
+    }
+
+    if (guardBase == 0) {
+      void *guard = mmap(nullptr, maxRecords * 16, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      void *table = mmap(nullptr, maxRecords * sizeof(Record *), PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      if (guard == MAP_FAILED || table == MAP_FAILED) {
+        fatal("cannot reserve the guard range and the record table");
+      }
+      guardBase = reinterpret_cast<uintptr_t>(guard);
+      recordTable = static_cast<Record **>(table);
+    }
+    active = true;
+    return true;
+  }
+
+
+  void init(const char *variable) {
+    const char *spec = getenv(variable);
+    if (spec == nullptr || *spec == '\0') {
+      return;
+    }
+    if (!configure(spec)) {
+      exit(2);
+    }
+  }
+
+
+  void reserve(size_t bytes) {
+    int64_t now = __atomic_add_fetch(&residentBytes, int64_t(bytes), __ATOMIC_RELAXED);
+    if (now <= int64_t(config.budgetBytes)) {
+      return;
+    }
+
+    lock();
+    // The new object is not live yet, so the eviction cannot choose it.
+    makeSpace(0);
+    unlock();
+  }
+
+
+  bool release(void *handle) {
+    auto *hte = reinterpret_cast<uint64_t *>(alaska::Mapping::from_handle(handle));
+    uint64_t value = load(hte);
+    if (stateOf(value) != State::Out) {
+      size_t size = Objects::usableSize(addressOf(value));
+      __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+      return false;
+    }
+
+    lock();
+    value = load(hte);
+    if (stateOf(value) != State::Out) {
+      // A swap-in ran between the two loads.
+      unlock();
+      size_t size = Objects::usableSize(addressOf(value));
+      __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+      return false;
+    }
+
+    uint32_t id = recordIdOf(value);
+    Record *record = recordTable[id];
+    Member *member = memberOf(record, hte);
+    if (member == nullptr) {
+      fatal("an out handle is not in its record");
+    }
+    member->live = 0;
+    record->live--;
+    if (record->live == 0) {
+      freeRecord(id);
+    }
+    stats.outFrees++;
+
+    // The mapping goes back to the handle policy; there is no slot to free.
+    cache().handles.release(reinterpret_cast<MappingSlot *>(hte));
+    unlock();
+    return true;
+  }
+
+
+  void *resident(void *handle) {
+    auto *hte = reinterpret_cast<uint64_t *>(alaska::Mapping::from_handle(handle));
+    uint64_t value = load(hte);
+    if (stateOf(value) == State::Out) {
+      lock();
+      value = load(hte);
+      if (stateOf(value) == State::Out) {
+        stats.explicitSwapIns++;
+        swapIn(hte, recordIdOf(value));
+        value = load(hte);
+      }
+      unlock();
+    }
+    return static_cast<char *>(addressOf(value)) + alaska::Mapping::offset_from_handle(handle);
+  }
+
+
+  size_t outSize(void *handle) {
+    auto *hte = reinterpret_cast<uint64_t *>(alaska::Mapping::from_handle(handle));
+    if (stateOf(load(hte)) != State::Out) {
+      return 0;
+    }
+
+    lock();
+    size_t size = 0;
+    uint64_t value = load(hte);
+    if (stateOf(value) == State::Out) {
+      Member *member = memberOf(recordTable[recordIdOf(value)], hte);
+      size = member ? Objects::classSize(member->sizeClass) : 0;
+    }
+    unlock();
+    if (size == 0) {
+      return Objects::usableSize(addressOf(load(hte)));
+    }
+    return size;
+  }
+
+
+  bool handleFault(uint64_t hid) {
+    if (!active || holding) {
+      return false;
+    }
+    uint64_t *hte = hteOf(hid);
+    if (!alloc::isReservedSlab(reinterpret_cast<uintptr_t>(hte))) {
+      return false;
+    }
+
+    while (true) {
+      uint64_t value = load(hte);
+      if (!isLive(hte, value)) {
+        return false;
+      }
+
+      switch (stateOf(value)) {
+        case State::Hot:
+          // Another thread fixed the entry first. The HTLB may still hold the invalid entry.
+          invalidate(hte);
+          return true;
+
+        case State::Cold:
+          if (!swap(hte, value, value & ~(hteInvalid | htePrefetched))) {
+            continue;
+          }
+          invalidate(hte);
+          __atomic_fetch_add(&stats.minorFaults, 1, __ATOMIC_RELAXED);
+          if (value & htePrefetched) {
+            __atomic_fetch_add(&stats.prefetchUsed, 1, __ATOMIC_RELAXED);
+          }
+          return true;
+
+        case State::Out:
+          lock();
+          value = load(hte);
+          if (stateOf(value) == State::Out) {
+            uint32_t id = recordIdOf(value);
+            stats.majorFaults++;
+            makeSpace(recordTable[id]->rawBytes);
+            swapIn(hte, id);
+          }
+          unlock();
+          return true;
+      }
+    }
+  }
+
+
+
+  //=========================
+  // Counters
+  //=========================
+
+  void mark() { marked = stats; }
+
+
+  Snapshot snapshot() {
+    return {stats.minorFaults, stats.prefetchUsed,
+            stats.majorFaults, stats.objectsOut,
+            stats.objectsIn,   stats.prefetched,
+            stats.outFrees,    __atomic_load_n(&residentBytes, __ATOMIC_RELAXED),
+            storeBytes};
+  }
+
+
+  void printStats(const char *prefix, bool sinceMark) {
+    const Stats &base = sinceMark ? marked : Stats{};
+
+#define VM_PRINT(name, field) \
+  alaska::printf("%s_" name "=%lu\n", prefix, (unsigned long)(stats.field - base.field))
+    VM_PRINT("MINOR_FAULTS", minorFaults);
+    VM_PRINT("PREFETCH_USED", prefetchUsed);
+    VM_PRINT("MAJOR_FAULTS", majorFaults);
+    VM_PRINT("HAND_STEPS", handSteps);
+    VM_PRINT("COLD_MARKS", coldMarks);
+    VM_PRINT("EVICT_FAILURES", evictFailures);
+    VM_PRINT("RECORDS_OUT", recordsOut);
+    VM_PRINT("OBJECTS_OUT", objectsOut);
+    VM_PRINT("BYTES_OUT", bytesOut);
+    VM_PRINT("STORED_BYTES_OUT", storedBytesOut);
+    VM_PRINT("STALE_MEMBERS", staleMembers);
+    VM_PRINT("OBJECTS_IN", objectsIn);
+    VM_PRINT("BYTES_IN", bytesIn);
+    VM_PRINT("PREFETCHED", prefetched);
+    VM_PRINT("OUT_FREES", outFrees);
+    VM_PRINT("EXPLICIT_SWAP_INS", explicitSwapIns);
+#undef VM_PRINT
+
+    static const char *const cohorts[] = {"object", "page", "reach"};
+    alaska::printf("%s_BUDGET_KB=%lu\n", prefix, (unsigned long)(config.budgetBytes / 1024));
+    alaska::printf("%s_COHORT=%s\n", prefix, cohorts[int(config.cohort)]);
+    alaska::printf("%s_COHORT_MAX=%u\n", prefix, config.cohortMax);
+    alaska::printf("%s_STORE=%s\n", prefix, config.store == StoreKind::Lz4 ? "lz4" : "copy");
+    alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
+    alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix,
+                   (long)__atomic_load_n(&residentBytes, __ATOMIC_RELAXED));
+    alaska::printf("%s_STORE_BYTES=%lu\n", prefix, (unsigned long)storeBytes);
+    alaska::printf("%s_STORE_PEAK=%lu\n", prefix, (unsigned long)storePeak);
+    alaska::printf("%s_RECORDS_LIVE=%lu\n", prefix, (unsigned long)recordsLive);
+  }
+
+}  // namespace alaska::vm

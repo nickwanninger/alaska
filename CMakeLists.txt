@@ -50,6 +50,10 @@ alaska_option(ALASKA_YUKON_INVAL 0)
 
 alaska_option(ALASKA_SIZE_BITS 32)
 
+# 1: the runtimes allocate through the Svalbard VM (runtime/alaska/vm/Vm.hpp). It stays off
+# until ALASKA_VM or YUKON_VM in the environment sets a budget.
+alaska_option(ALASKA_VM 0)
+
 # The page layout of the template allocator: sized (a header before each object) or packed
 # (one header array at the start of each page). See runtime/rt/Allocator.hpp.
 alaska_option_nodef(ALASKA_PAGE_LAYOUT sized)

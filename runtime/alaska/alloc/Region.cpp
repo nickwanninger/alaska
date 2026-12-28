@@ -60,6 +60,9 @@ namespace alaska::alloc {
   // The first slab index that a reservation tries. Every earlier index is reserved.
   static uintptr_t nextSlab = 0;
 
+  // One past the highest index that a reservation returned. Written under slabLock.
+  static uintptr_t highWater = 0;
+
   // True after the whole slab range is mapped. Slabs then need no system call: demand paging
   // supplies their memory.
   static bool rangeMapped = false;
@@ -143,6 +146,9 @@ namespace alaska::alloc {
         setSlabBit(nextSlab, true);
         slab = reinterpret_cast<void *>(slabBase + nextSlab * slabBytes);
         nextSlab++;
+        if (nextSlab > highWater) {
+          __atomic_store_n(&highWater, nextSlab, __ATOMIC_RELEASE);
+        }
       }
     }
 
@@ -175,6 +181,9 @@ namespace alaska::alloc {
     }
     return isSlabBitSet((address - slabBase) / slabBytes);
   }
+
+
+  uintptr_t slabHighWater() { return __atomic_load_n(&highWater, __ATOMIC_ACQUIRE); }
 
 
   int handleTableDescriptor() { return handleTableDevice; }

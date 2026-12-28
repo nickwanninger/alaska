@@ -58,6 +58,10 @@ namespace alaska::alloc {
   // True if `address` is inside a slab that reserveSlab returned and releaseSlab did not free.
   bool isReservedSlab(uintptr_t address);
 
+  // One past the highest slab index that reserveSlab returned. Slab i starts at
+  // slabBase + i * slabBytes.
+  uintptr_t slabHighWater();
+
   // The descriptor of /dev/alaska when it backs the slab range, or -1.
   int handleTableDescriptor();
 

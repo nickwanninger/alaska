@@ -34,6 +34,7 @@ sanity: alaska
 test: alaska
 	@build/runtime/alaska_test
 	@build/runtime/alaska_alloc_test
+	@build/runtime/alaska_vm_test
 
 .PHONY: alaska all
 

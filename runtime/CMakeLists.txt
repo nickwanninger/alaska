@@ -295,7 +295,8 @@ if (ALASKA_ENABLE_TESTING)
   # The template allocator and the old HandleTable both map the handle table at the same base,
   # so their tests run in separate processes.
   set(ALLOC_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/test/alloc_test.cpp")
-  list(REMOVE_ITEM TEST_SOURCES ${ALLOC_TEST_SOURCES})
+  set(VM_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/test/vm_test.cpp")
+  list(REMOVE_ITEM TEST_SOURCES ${ALLOC_TEST_SOURCES} ${VM_TEST_SOURCES})
 
 
 	add_executable(
@@ -319,5 +320,10 @@ if (ALASKA_ENABLE_TESTING)
   target_link_libraries(alaska_alloc_test GTest::gtest_main alaska_core dl pthread)
   target_link_options(alaska_alloc_test PRIVATE -Wl,--disable-new-dtags)
   gtest_discover_tests(alaska_alloc_test)
+
+  add_executable(alaska_vm_test ${VM_TEST_SOURCES})
+  target_link_libraries(alaska_vm_test GTest::gtest_main alaska_core dl pthread)
+  target_link_options(alaska_vm_test PRIVATE -Wl,--disable-new-dtags)
+  gtest_discover_tests(alaska_vm_test)
 
 endif(ALASKA_ENABLE_TESTING)

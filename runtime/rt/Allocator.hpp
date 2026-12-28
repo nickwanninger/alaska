@@ -17,6 +17,7 @@
 #include <alaska/alloc/SizedPageHeap.hpp>
 #include <alaska/alloc/SlabHandles.hpp>
 #include <alaska/alloc/ThreadCache.hpp>
+#include <alaska/vm/VmHandleMode.hpp>
 
 namespace alaska {
 
@@ -31,7 +32,18 @@ namespace alaska {
 
   using RuntimeCache = alloc::ThreadCache<alloc::SlabHandles, RuntimeObjects, alloc::ThreadOwner>;
 
+  // The handle mode of the runtimes. With ALASKA_VM, allocation goes through the Svalbard VM
+  // (alaska/vm/Vm.hpp), which is off until its environment variable sets a budget.
+#if ALASKA_VM
+  template <class Cache>
+  using RuntimeHandleMode = vm::VmHandleMode<Cache>;
+#else
+  template <class Cache>
+  using RuntimeHandleMode = alloc::HandleMode<Cache>;
+#endif
+
   // The compiler runtime does not replace malloc, so foreign pointers go to libc's free.
-  using RuntimeAllocator = alloc::Allocator<RuntimeCache, alloc::LargeHeap<alloc::SystemForeign>>;
+  using RuntimeAllocator =
+      alloc::Allocator<RuntimeCache, alloc::LargeHeap<alloc::SystemForeign>, RuntimeHandleMode>;
 
 }  // namespace alaska
