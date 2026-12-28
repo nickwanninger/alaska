@@ -1113,8 +1113,13 @@ namespace alaska::vm {
     }
     qsort(candidates, count, sizeof(Candidate), byLiveBytes);
 
-    for (uint32_t i = 0; i < count && pageMemory > target; i++) {
-      Candidate &victim = candidates[i];
+    // Choose the pages first, then unlink all of them, and only then move objects: a move can
+    // refill the active page of a class from the owner list, and a page that is still in the
+    // list could become active and then be released while the cache allocates from it.
+    uint32_t chosen = 0;
+    uint64_t remaining = pageMemory;
+    for (uint32_t i = 0; i < count && remaining > target; i++) {
+      Candidate victim = candidates[i];
       uintptr_t capacity = alloc::pageBytes - alloc::SizedPage::firstSlot;
       // Releasing the page removes its free slots, and its objects need free slots elsewhere.
       uint64_t needed = (capacity - victim.live) + victim.live;
@@ -1122,12 +1127,21 @@ namespace alaska::vm {
         continue;
       }
       spare[victim.sizeClass] -= needed;
+      candidates[chosen++] = victim;
+      remaining -= alloc::pageBytes;
+    }
 
-      unlinkPage(victim.page, victim.sizeClass);
+    for (uint32_t i = 0; i < chosen; i++) {
+      unlinkPage(candidates[i].page, candidates[i].sizeClass);
+    }
+    for (uint32_t i = 0; i < chosen; i++) {
+      Candidate &victim = candidates[i];
       evacuate(victim.page);
+      if (objects.active[victim.sizeClass] == victim.page) {
+        fatal("compaction would release an active page");
+      }
       alloc::releasePage(victim.page);
       stats.pagesReleased++;
-      pageMemory -= alloc::pageBytes;
     }
   }
 
