@@ -76,6 +76,9 @@ namespace alaska::vm {
     uint64_t compactPercent = 50;
     // slack_pct: compaction runs when the object pages exceed the budget by this percent.
     uint64_t slackPercent = 25;
+    // compact_every_pct: a compaction runs at most once per this percent of the budget in
+    // evicted bytes. A compaction scans every page of the cache, so it must be rare.
+    uint64_t compactEveryPercent = 50;
     // clean=on | off: keep the record after a swap-in and track writes with NO_WRITE (Vm.hpp).
     bool clean = false;
   };
@@ -137,8 +140,7 @@ namespace alaska::vm {
   static uint64_t storePeak = 0;
   static uint64_t recordsLive = 0;
 
-  // Bytes evicted since the last compaction. A compaction runs at most once per budget / 8
-  // evicted bytes.
+  // Bytes evicted since the last compaction (see compact_every_pct).
   static uint64_t evictedSinceCompaction = 0;
 
 
@@ -187,6 +189,8 @@ namespace alaska::vm {
         config.compact = strcmp(value, "on") == 0;
       } else if (strcmp(item, "compact_pct") == 0) {
         config.compactPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "compact_every_pct") == 0) {
+        config.compactEveryPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "slack_pct") == 0) {
         config.slackPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "clean") == 0) {
@@ -263,6 +267,31 @@ namespace alaska::vm {
 
   // Drop the HID from the HTLB after a change of its HTE.
   static void invalidate(uint64_t *hte) { reinterpret_cast<alaska::Mapping *>(hte)->invalidate(); }
+
+
+  // Drop the HID from the HTLB without the fence that orders younger accesses after it. The
+  // caller calls fence() before anything that depends on the new entry: freeing the old slot,
+  // or copying bytes that the program may still write. A cold mark needs no fence, because a
+  // stale hot entry only delays the next sample.
+  static void invalidateLater(uint64_t *hte) {
+#if defined(__riscv) && !defined(ALASKA_YUKON_NO_HARDWARE) && \
+    (ALASKA_YUKON_INVAL == 1 || ALASKA_YUKON_INVAL == 2)
+    uint64_t command = (3UL << 62) | (uint64_t(hidOf(hte)) << 32) | (1 * 8);
+    __asm__ volatile("" ::: "memory");
+    *reinterpret_cast<volatile uint64_t *>(command) = 0;
+#else
+    invalidate(hte);
+#endif
+  }
+
+
+  static void fence() {
+#if defined(__riscv)
+    __asm__ volatile("fence rw, rw" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+  }
 
 
   // True if `value`, read from `hte`, is a live mapping. A free entry is zero or links to an
@@ -708,6 +737,7 @@ namespace alaska::vm {
     stats.gatherCycles += now() - gatherStart;
 
     uint32_t kept = 0;
+    bool marked = false;
     for (uint32_t i = 0; i < cohort.count; i++) {
       uint64_t *hte = cohort.members[i];
       uint64_t value = load(hte);
@@ -719,7 +749,8 @@ namespace alaska::vm {
         if (!swap(hte, value, cold)) {
           continue;
         }
-        invalidate(hte);
+        invalidateLater(hte);
+        marked = true;
         value = cold;
       }
       if (config.clean && recordOfHid[hidOf(hte)] != 0) {
@@ -738,6 +769,10 @@ namespace alaska::vm {
     if (kept == 0) {
       return;
     }
+    // The members that were hot are cold now: the copy below must not miss a write.
+    if (marked) {
+      fence();
+    }
 
     uint64_t writeStart = now();
     Record *record = writeRecord(cohort, values);
@@ -751,14 +786,22 @@ namespace alaska::vm {
         stats.staleMembers++;
         continue;
       }
-      invalidate(hte);
+      invalidateLater(hte);
+      record->members()[i].live = 1;
+    }
+    // No access may use an old translation once its slot is free.
+    fence();
 
+    for (uint32_t i = 0; i < cohort.count; i++) {
+      if (!record->members()[i].live) {
+        continue;
+      }
+      uint64_t *hte = cohort.members[i];
       void *data = addressOf(values[i]);
       size_t size = Objects::usableSize(data);
       releaseSlot(data);
       __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
 
-      record->members()[i].live = 1;
       record->live++;
       if (config.clean) {
         recordOfHid[hidOf(hte)] = id;
@@ -803,7 +846,7 @@ namespace alaska::vm {
 
         case State::Hot:
           if (swap(hte, value, value | hteInvalid)) {
-            invalidate(hte);
+            invalidateLater(hte);
             stats.coldMarks++;
           }
           continue;
@@ -887,13 +930,15 @@ namespace alaska::vm {
         }
       }
       __atomic_store_n(hte, value, __ATOMIC_RELEASE);
-      invalidate(hte);
+      invalidateLater(hte);
 
       __atomic_fetch_add(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
       stats.objectsIn++;
       stats.bytesIn += size;
     }
 
+    // The retried access must see the new entries.
+    fence();
     if (!config.clean) {
       freeRecord(id);
     }
@@ -1083,7 +1128,8 @@ namespace alaska::vm {
 
 
   static void maybeCompact() {
-    if (!config.compact || evictedSinceCompaction < config.budgetBytes / 8) {
+    if (!config.compact ||
+        evictedSinceCompaction < config.budgetBytes * config.compactEveryPercent / 100) {
       return;
     }
     evictedSinceCompaction = 0;
