@@ -241,3 +241,93 @@ TEST(VmCompact, PagesFollowTheBudget) {
     ASSERT_TRUE(vm::configure("budget_kb=0"));
   }
 }
+
+
+// A random mix of allocations, frees, reallocs, reads and writes under a small budget, checked
+// against a shadow copy of every object. Each access translates the handle again, as the Yukon
+// hardware does, so eviction and compaction can move any object between two operations.
+class VmModel : public ::testing::TestWithParam<const char *> {};
+
+TEST_P(VmModel, RandomOperationsKeepEveryByte) {
+  std::string spec = std::string("budget_kb=128,") + GetParam();
+  ASSERT_TRUE(vm::configure(spec.c_str()));
+
+  struct Object {
+    void *handle;
+    std::vector<uint8_t> shadow;
+  };
+  std::vector<Object> objects;
+  uint64_t state = 12345;
+  auto next = [&] {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+  };
+  // Small objects most of the time, as in C programs.
+  auto randomSize = [&] {
+    return (next() % 8 == 0) ? 1 + next() % 2000 : 1 + next() % 120;
+  };
+
+  for (int step = 0; step < 200000; step++) {
+    uint64_t op = next() % 100;
+    if (objects.empty() || op < 30) {
+      size_t size = randomSize();
+      Object object{VmAllocator::halloc(size), std::vector<uint8_t>(size)};
+      for (auto &byte : object.shadow) {
+        byte = uint8_t(next());
+      }
+      memcpy(access(object.handle), object.shadow.data(), size);
+      objects.push_back(std::move(object));
+      continue;
+    }
+
+    size_t index = next() % objects.size();
+    Object &object = objects[index];
+    if (op < 45) {
+      VmAllocator::hfree(object.handle);
+      objects[index] = std::move(objects.back());
+      objects.pop_back();
+    } else if (op < 52) {
+      size_t size = randomSize();
+      object.handle = VmAllocator::hrealloc(object.handle, size);
+      size_t old = object.shadow.size();
+      object.shadow.resize(size);
+      for (size_t i = old; i < size; i++) {
+        object.shadow[i] = uint8_t(next());
+        static_cast<uint8_t *>(access(object.handle))[i] = object.shadow[i];
+      }
+    } else if (op < 62 && object.shadow.size() >= 8) {
+      // Store the handle of another object, so that the reach walk finds edges.
+      size_t offset = (next() % (object.shadow.size() / 8)) * 8;
+      void *other = objects[next() % objects.size()].handle;
+      memcpy(&object.shadow[offset], &other, sizeof(other));
+      memcpy(static_cast<uint8_t *>(access(object.handle)) + offset, &other, sizeof(other));
+    } else if (op < 70) {
+      size_t offset = next() % object.shadow.size();
+      uint8_t value = uint8_t(next());
+      object.shadow[offset] = value;
+      static_cast<uint8_t *>(access(object.handle))[offset] = value;
+    } else {
+      ASSERT_EQ(memcmp(access(object.handle), object.shadow.data(), object.shadow.size()), 0)
+          << "step " << step;
+    }
+  }
+
+  for (auto &object : objects) {
+    ASSERT_EQ(memcmp(access(object.handle), object.shadow.data(), object.shadow.size()), 0);
+    VmAllocator::hfree(object.handle);
+  }
+  auto counters = vm::snapshot();
+  EXPECT_GT(counters.majorFaults, 0u);
+  if (strstr(GetParam(), "object") == nullptr) {
+    EXPECT_GT(counters.prefetched, 0u);
+  }
+  ASSERT_TRUE(vm::configure("budget_kb=0"));
+}
+
+INSTANTIATE_TEST_SUITE_P(Configs, VmModel,
+                         ::testing::Values("cohort=object,store=copy", "cohort=page,store=lz4",
+                                           "cohort=reach:16,store=lz4",
+                                           "cohort=reach:64,store=lz4,compact=off",
+                                           "cohort=page,store=copy,prefetch=hot,compact_pct=90"));

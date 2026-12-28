@@ -99,7 +99,24 @@ namespace alaska::vm {
     uint64_t pagesReleased;
     uint64_t objectsMoved;
     uint64_t bytesMoved;
+    // Cycles (rdcycle on RISC-V, the TSC on x86) in each part of the VM.
+    uint64_t evictCycles;
+    uint64_t swapInCycles;
+    uint64_t compactCycles;
   };
+
+  static inline uint64_t now() {
+#if defined(__riscv)
+    uint64_t cycles;
+    asm volatile("rdcycle %0" : "=r"(cycles));
+    return cycles;
+#elif defined(__x86_64__)
+    return __builtin_ia32_rdtsc();
+#else
+    return 0;
+#endif
+  }
+
 
   static Config config;
   static Stats stats;
@@ -281,14 +298,22 @@ namespace alaska::vm {
       return nullptr;
     }
 
-    uint64_t hid = hand;
-    hand = (hand + 1) % (slabs * entriesPerSlab);
+    uint64_t total = slabs * entriesPerSlab;
+    uint64_t hid = hand % total;
+    hand = (hid + 1) % total;
 
     if (hid % entriesPerSlab < firstEntry) {
       return nullptr;
     }
     auto *hte = hteOf(hid);
     if (!alloc::isReservedSlab(reinterpret_cast<uintptr_t>(hte))) {
+      return nullptr;
+    }
+
+    // The slab never handed out the entries from its cursor on: go to the next slab.
+    auto *slab = alloc::Slab::of(reinterpret_cast<MappingSlot *>(hte));
+    if (reinterpret_cast<uintptr_t>(hte) >= slab->cursor) {
+      hand = (hid / entriesPerSlab + 1) * entriesPerSlab % total;
       return nullptr;
     }
     return hte;
@@ -726,17 +751,20 @@ namespace alaska::vm {
 
   // Evict until `bytes` more fit under the low mark.
   static void makeSpace(int64_t bytes) {
+    uint64_t start = now();
     while (__atomic_load_n(&residentBytes, __ATOMIC_RELAXED) + bytes > lowMark()) {
       if (!evictOne()) {
-        return;
+        break;
       }
     }
+    stats.evictCycles += now() - start;
   }
 
 
   // Bring the record of `faulting` back. The faulting object becomes hot; the other members
   // are prefetches and become cold or hot (config.prefetchCold).
   static void swapIn(uint64_t *faulting, uint32_t id) {
+    uint64_t start = now();
     Record *record = recordTable[id];
     const char *image = readRecord(record);
 
@@ -780,6 +808,7 @@ namespace alaska::vm {
     }
 
     freeRecord(id);
+    stats.swapInCycles += now() - start;
   }
 
 
@@ -969,7 +998,9 @@ namespace alaska::vm {
       return;
     }
     evictedSinceCompaction = 0;
+    uint64_t start = now();
     compact();
+    stats.compactCycles += now() - start;
   }
 #else
   static void maybeCompact() {}
@@ -1200,6 +1231,9 @@ namespace alaska::vm {
     VM_PRINT("PAGES_RELEASED", pagesReleased);
     VM_PRINT("OBJECTS_MOVED", objectsMoved);
     VM_PRINT("BYTES_MOVED", bytesMoved);
+    VM_PRINT("EVICT_CYCLES", evictCycles);
+    VM_PRINT("SWAP_IN_CYCLES", swapInCycles);
+    VM_PRINT("COMPACT_CYCLES", compactCycles);
 #undef VM_PRINT
 
     static const char *const cohorts[] = {"object", "page", "reach"};
