@@ -7,6 +7,7 @@
 #include <alaska/vm/Vm.hpp>
 #include <rt/Allocator.hpp>
 
+#include <iostream>
 #include <stdint.h>
 #include <string.h>
 #include <vector>
@@ -351,7 +352,12 @@ INSTANTIATE_TEST_SUITE_P(
                       "cohort=reach:64,store=copy,place=cohort,compact=off",
                       "cohort=object,store=lz4,place=cohort,compact_pct=90",
                       "cohort=near:16,store=lz4,place=cohort,prefetch=hot",
-                      "cohort=near:16,store=lz4,place=cohort,clean=on"));
+                      "cohort=near:16,store=lz4,place=cohort,clean=on",
+                      "cohort=reach:16,store=lz4,place=cohort,cohort_evict=off",
+                      "cohort=reach:16,store=lz4,defer=256", "cohort=reach:16,store=lz4,defer=4096",
+                      "cohort=reach:16,store=lz4,place=cohort,defer=64",
+                      "cohort=near:16,store=lz4,place=cohort,"
+                      "cohort_pct=90,clean=on"));
 
 
 // Accesses as the Yukon hardware does them: a read faults only on INVALID, a write also on
@@ -505,4 +511,99 @@ TEST(VmPlace, CohortsFollowTheUse) {
   }
 
   EXPECT_LT(majors[1], majors[0] / 4) << "sized " << majors[0] << ", cohort " << majors[1];
+}
+
+
+// The object pages stay near the budget at all times, not only after a compaction, while objects
+// leave and come back many times.
+TEST(VmPlace, PagesStayNearTheBudget) {
+  for (bool place : {false, true}) {
+    std::string spec = "budget_kb=4096,cohort=reach:16,store=lz4,compact_every_pct=12,place=";
+    spec += place ? "cohort" : "sized";
+    // VM_PLACE_KEYS adds configuration keys, and VM_PLACE_STATS prints the counters.
+    if (const char *keys = getenv("VM_PLACE_KEYS")) {
+      spec += std::string(",") + keys;
+    }
+    ASSERT_TRUE(vm::configure(spec.c_str()));
+
+    constexpr int count = 200000;
+    std::vector<void *> objects;
+    for (int i = 0; i < count; i++) {
+      objects.push_back(VmAllocator::halloc(48));
+      fill(objects[i], 48, i);
+    }
+
+    uint64_t state = 99;
+    uintptr_t peak = 0;
+    uintptr_t sum = 0;
+    constexpr int uses = 2000000;
+    for (int i = 0; i < uses; i++) {
+      state = state * 6364136223846793005ul + 1442695040888963407ul;
+      int index = int((state >> 33) % count);
+      // Half of the uses go to a tenth of the objects.
+      if ((state >> 20) & 1) {
+        index /= 10;
+      }
+      ASSERT_TRUE(check(objects[index], 48, index));
+      sum += alloc::pagesInUse();
+      if (alloc::pagesInUse() > peak) {
+        peak = alloc::pagesInUse();
+      }
+    }
+    peak *= alloc::pageBytes;
+    RecordProperty(place ? "cohort_peak" : "sized_peak", int(peak));
+    if (getenv("VM_PLACE_STATS")) {
+      std::cout << "PAGE_PEAK=" << peak << "\nPAGE_MEAN=" << sum / uses * alloc::pageBytes
+                << std::endl;
+      vm::printStats("PLACE", false);
+    }
+
+    // A 48-byte object takes 64 bytes on a page. Then the slack of 25 %, and the open pages.
+    EXPECT_LE(peak, 4096ul * 1024 * 64 / 48 * 5 / 4 + 8 * alloc::pageBytes);
+
+    for (void *handle : objects) {
+      VmAllocator::hfree(handle);
+    }
+    ASSERT_TRUE(vm::configure("budget_kb=0"));
+  }
+}
+
+
+// A parent points to ten leaves that the program allocated before it. A leaf holds no handles,
+// so without defer=N a leaf that the hand reaches before its parent leaves alone.
+TEST(VmDefer, LeavesLeaveWithTheirParent) {
+  constexpr int parents = 4096;
+  constexpr int leaves = 10;
+  double perRecord[2];
+
+  for (bool defer : {false, true}) {
+    std::string spec = "budget_kb=256,cohort=reach:16,store=lz4,defer=";
+    ASSERT_TRUE(vm::configure((spec + (defer ? "64" : "0")).c_str()));
+
+    auto before = vm::snapshot();
+    std::vector<void *> objects;
+    for (int p = 0; p < parents; p++) {
+      void *children[leaves];
+      for (int l = 0; l < leaves; l++) {
+        children[l] = VmAllocator::halloc(32);
+        fill(children[l], 32, l);
+        objects.push_back(children[l]);
+      }
+      void *parent = VmAllocator::halloc(sizeof(children));
+      memcpy(access(parent), children, sizeof(children));
+      objects.push_back(parent);
+    }
+    auto after = vm::snapshot();
+    perRecord[defer] =
+        double(after.objectsOut - before.objectsOut) / double(after.recordsOut - before.recordsOut);
+
+    for (void *handle : objects) {
+      VmAllocator::hfree(handle);
+    }
+    EXPECT_EQ(vm::snapshot().storeBytes, 0u);
+    ASSERT_TRUE(vm::configure("budget_kb=0"));
+  }
+
+  EXPECT_GT(perRecord[1], 8.0);
+  EXPECT_GT(perRecord[1], 2 * perRecord[0]);
 }

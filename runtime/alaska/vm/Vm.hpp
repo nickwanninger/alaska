@@ -129,6 +129,7 @@ namespace alaska::vm {
     uint64_t prefetchUsed;
     uint64_t majorFaults;
     uint64_t objectsOut;
+    uint64_t recordsOut;
     uint64_t objectsIn;
     uint64_t prefetched;
     uint64_t outFrees;

@@ -56,6 +56,8 @@ namespace alaska::vm {
   enum class CohortKind { Object, Page, Reach, Near };
   enum class StoreKind { Copy, Lz4 };
 
+  static constexpr uint32_t maxDeferred = 4096;
+
   // The keys of ALASKA_VM / YUKON_VM.
   struct Config {
     // budget_kb: the limit on the bytes of resident objects (slot sizes). 0 turns the VM off.
@@ -65,6 +67,10 @@ namespace alaska::vm {
     // cohort=object | page | reach:N | near:N
     CohortKind cohort = CohortKind::Reach;
     uint32_t cohortMax = 16;
+    // defer=N: a victim whose cohort is the victim alone waits until N later ones wait too. An
+    // object that holds no handles has no cohort of its own, but it can join the cohort of an
+    // object that points to it, if the hand reaches that object in the meantime. At most 4096.
+    uint32_t defer = 0;
     // place=sized | cohort: where a swap-in puts objects. sized: in the size-class pages of the
     // allocator. cohort: in cohort pages, which also give the cohort of their objects.
     bool placeCohort = false;
@@ -82,6 +88,13 @@ namespace alaska::vm {
     uint64_t compactPercent = 50;
     // slack_pct: compaction runs when the object pages exceed the budget by this percent.
     uint64_t slackPercent = 25;
+    // cohort_pct: the same limit for cohort pages. They do not reuse holes, so they need a
+    // higher one. A page at p percent costs p / (100 - p) bytes of copies for each byte that it
+    // gives back.
+    uint64_t cohortPercent = 75;
+    // cohort_evict=on | off: a trim evicts the cold objects of a sparse cohort page, with their
+    // cohorts, and copies only the hot ones. Off: it copies all of them.
+    bool cohortEvict = true;
     // compact_every_pct: a compaction runs at most once per this percent of the budget in
     // evicted bytes. A compaction scans every page of the cache, so it must be rare.
     uint64_t compactEveryPercent = 50;
@@ -104,6 +117,8 @@ namespace alaska::vm {
     uint64_t handSteps;
     uint64_t coldMarks;  // hot handles that the hand made cold
     uint64_t evictFailures;
+    uint64_t deferred;     // victims without a cohort that had to wait (defer=N)
+    uint64_t deferredOut;  // of those, the ones that left alone after the wait
     uint64_t recordsOut;
     uint64_t objectsOut;
     uint64_t bytesOut;
@@ -191,6 +206,12 @@ namespace alaska::vm {
           alaska::printf("VM: unknown cohort '%s'\n", value);
           return false;
         }
+      } else if (strcmp(item, "defer") == 0) {
+        config.defer = strtoul(value, nullptr, 0);
+        if (config.defer > maxDeferred) {
+          alaska::printf("VM: defer is at most %u\n", maxDeferred);
+          return false;
+        }
       } else if (strcmp(item, "place") == 0) {
         config.placeCohort = strcmp(value, "cohort") == 0;
       } else if (strcmp(item, "pause") == 0) {
@@ -210,6 +231,10 @@ namespace alaska::vm {
         config.compact = strcmp(value, "on") == 0;
       } else if (strcmp(item, "compact_pct") == 0) {
         config.compactPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "cohort_evict") == 0) {
+        config.cohortEvict = strcmp(value, "on") == 0;
+      } else if (strcmp(item, "cohort_pct") == 0) {
+        config.cohortPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "compact_every_pct") == 0) {
         config.compactEveryPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "slack_pct") == 0) {
@@ -400,6 +425,8 @@ namespace alaska::vm {
   static CohortPage *openPages[streams];
   static CohortPage *cohortPages = nullptr;  // the list of all cohort pages
   static uint64_t cohortPageCount = 0;
+  // Cohort pages that opened since the last trim (see trimCohortPages).
+  static uint64_t openedSinceTrim = 0;
 
   // One bit per page of the page range: set for cohort pages. It tells the two page kinds apart.
   static constexpr uint64_t pageRangePages = alloc::pageRangeBytes / alloc::pageBytes;
@@ -467,6 +494,7 @@ namespace alaska::vm {
     }
     cohortPages = page;
     cohortPageCount++;
+    openedSinceTrim++;
     markCohortPage(page, true);
     openPages[stream] = page;
   }
@@ -1026,15 +1054,10 @@ namespace alaska::vm {
   static uint64_t cohortValues[maxMembers];
 
 
-  // Move the victim's cohort to the store. Every member becomes cold before the copy, so an
-  // access during the swap-out faults and its CAS wins; that member then stays resident.
-
-  static void swapOut(uint64_t *victim) {
+  // Move the cohort of the last gather() to the store. Every member becomes cold before the copy,
+  // so an access during the swap-out faults and its CAS wins; that member then stays resident.
+  static void swapOutCohort() {
     uint64_t *values = cohortValues;
-    uint64_t gatherStart = now();
-    gather(cohort, victim);
-    stats.gatherCycles += now() - gatherStart;
-
     uint32_t kept = 0;
     bool marked = false;
     for (uint32_t i = 0; i < cohort.count; i++) {
@@ -1123,6 +1146,43 @@ namespace alaska::vm {
   }
 
 
+  static void gatherTimed(uint64_t *victim) {
+    uint64_t start = now();
+    gather(cohort, victim);
+    stats.gatherCycles += now() - start;
+  }
+
+
+  static void swapOut(uint64_t *victim) {
+    gatherTimed(victim);
+    swapOutCohort();
+  }
+
+
+  // The victims that wait (defer=N), oldest at `deferHead`. An entry names an HTE, not an object:
+  // the object can be used, freed or evicted while it waits, so the state decides at the end.
+  static uint64_t *deferRing[maxDeferred];
+  static uint32_t deferHead = 0;
+  static uint32_t deferCount = 0;
+
+
+  // Swap out the oldest waiting victim that is still cold. Returns false if there is none.
+  static bool evictDeferred() {
+    while (deferCount > 0) {
+      uint64_t *hte = deferRing[deferHead];
+      deferHead = (deferHead + 1) % maxDeferred;
+      deferCount--;
+      uint64_t value = load(hte);
+      if (isLive(hte, value) && stateOf(value) == State::Cold) {
+        swapOut(hte);
+        stats.deferredOut++;
+        return true;
+      }
+    }
+    return false;
+  }
+
+
   // Find one victim with the hand and swap out its cohort. Returns false if a full turn of the
   // hand twice over finds no victim.
   static bool evictOne() {
@@ -1156,11 +1216,24 @@ namespace alaska::vm {
             swap(hte, value, value & ~htePrefetched);
             continue;
           }
-          swapOut(hte);
+          gatherTimed(hte);
+          if (cohort.count == 1 && config.defer != 0) {
+            deferRing[(deferHead + deferCount) % maxDeferred] = hte;
+            deferCount++;
+            stats.deferred++;
+            if (deferCount >= config.defer && evictDeferred()) {
+              return true;
+            }
+            continue;
+          }
+          swapOutCohort();
           return true;
       }
     }
 
+    if (evictDeferred()) {
+      return true;
+    }
     stats.evictFailures++;
     return false;
   }
@@ -1331,44 +1404,98 @@ namespace alaska::vm {
   }
 
 
-  // Move the objects of sparse cohort pages to the packed pages, in address order, until the
-  // object pages need at most `target` bytes. The order and the groups of a page stay the same.
-  static void compactCohortPages(uint64_t target) {
-    CohortPage *page = cohortPages;
-    while (page != nullptr && alloc::pagesInUse() * alloc::pageBytes > target) {
-      CohortPage *next = page->next;
-      bool open = false;
-      for (CohortPage *candidate : openPages) {
-        open |= candidate == page;
-      }
-      if (open || page->liveBytes * 100 >= alloc::pageBytes * config.compactPercent) {
-        page = next;
-        continue;
-      }
-
-      Stream stream = page->staging ? PackedStaging : PackedUsed;
-      int lastGroup = -1;
+#if !defined(ALASKA_PAGE_LAYOUT_PACKED)
+  // Move the objects of `page` to the packed pages in address order, and release it. The order
+  // and the groups of the objects stay the same.
+  static void evacuateCohortPage(CohortPage *page) {
+    if (config.cohortEvict) {
       void *data = page->first();
       while (data != nullptr) {
-        void *following = page->after(data);
-        int group = CohortPage::groupOf(data);
-        size_t cls = CohortPage::classOf(data);
-        moveObject(CohortPage::entryOf(data), data, [&](uint64_t *hte) {
-          return appendTo(stream, hte, cls, group != lastGroup);
-        });
-        lastGroup = group;
-        // The last object of the page releases it.
-        removeFromCohortPage(data);
-        data = following;
+        uint64_t *hte = CohortPage::entryOf(data);
+        uint64_t value = load(hte);
+        // A prefetched object keeps its turn of the hand to show that the program uses it.
+        if (stateOf(value) == State::Cold && !(value & htePrefetched)) {
+          swapOut(hte);
+          if (!onCohortPage(page)) {
+            // The last object left, and the page with it.
+            stats.pagesReleased++;
+            return;
+          }
+        }
+        data = page->after(data);
       }
-      stats.pagesReleased++;
-      // The moves can fill a packed page and release it, if all its objects left before.
-      page = next != nullptr && onCohortPage(next) ? next : nullptr;
+    }
+
+    Stream stream = page->staging ? PackedStaging : PackedUsed;
+    int lastGroup = -1;
+    void *data = page->first();
+    while (data != nullptr) {
+      void *following = page->after(data);
+      int group = CohortPage::groupOf(data);
+      size_t cls = CohortPage::classOf(data);
+      moveObject(CohortPage::entryOf(data), data, [&](uint64_t *hte) {
+        return appendTo(stream, hte, cls, group != lastGroup);
+      });
+      lastGroup = group;
+      // The last object of the page releases it.
+      removeFromCohortPage(data);
+      data = following;
+    }
+    stats.pagesReleased++;
+  }
+
+
+  static bool isOpen(const CohortPage *page) {
+    for (const CohortPage *open : openPages) {
+      if (open == page) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+
+  static uint64_t pageTarget() { return config.budgetBytes * (100 + config.slackPercent) / 100; }
+
+
+  // Release the sparsest cohort pages while the object pages exceed their target. A cohort page
+  // never reuses a hole, so new pages open all the time; this runs after each one that opens and
+  // releases a few, so the page memory does not grow between two compactions.
+  static void trimCohortPages() {
+    constexpr uint32_t most = 8;
+    if (openedSinceTrim == 0 || alloc::pagesInUse() * alloc::pageBytes <= pageTarget()) {
+      return;
+    }
+    openedSinceTrim = 0;
+
+    // The `most` sparsest pages below the limit, sparsest first.
+    CohortPage *sparse[most];
+    uint32_t count = 0;
+    uint64_t limit = alloc::pageBytes * config.cohortPercent / 100;
+    for (CohortPage *page = cohortPages; page; page = page->next) {
+      if (page->liveBytes >= limit || isOpen(page)) {
+        continue;
+      }
+      if (count == most && sparse[most - 1]->liveBytes <= page->liveBytes) {
+        continue;
+      }
+      uint32_t slot = count < most ? count++ : most - 1;
+      while (slot > 0 && sparse[slot - 1]->liveBytes > page->liveBytes) {
+        sparse[slot] = sparse[slot - 1];
+        slot--;
+      }
+      sparse[slot] = page;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+      if (alloc::pagesInUse() * alloc::pageBytes <= pageTarget()) {
+        break;
+      }
+      evacuateCohortPage(sparse[i]);
     }
   }
 
 
-#if !defined(ALASKA_PAGE_LAYOUT_PACKED)
   // The HTE of the live object in a SizedPage slot, or null if the slot is free.
   static uint64_t *liveSlot(uintptr_t slot) {
     auto owner = reinterpret_cast<uintptr_t>(reinterpret_cast<alloc::Slot *>(slot)->owner);
@@ -1453,17 +1580,12 @@ namespace alaska::vm {
   // the released pages, per size class.
   static void compact() {
     auto &objects = cache().objects;
-    uint64_t target = config.budgetBytes * (100 + config.slackPercent) / 100;
-    if (alloc::pagesInUse() * alloc::pageBytes <= target) {
-      return;
-    }
-    stats.compactions++;
-
-    compactCohortPages(target);
+    uint64_t target = pageTarget();
     uint64_t pageMemory = alloc::pagesInUse() * alloc::pageBytes;
     if (pageMemory <= target) {
       return;
     }
+    stats.compactions++;
 
     // The free slot bytes of each class, in the pages that stay.
     static uint64_t spare[Objects::classes];
@@ -1516,12 +1638,16 @@ namespace alaska::vm {
 
 
   static void maybeCompact() {
-    if (!config.compact ||
-        evictedSinceCompaction < config.budgetBytes * config.compactEveryPercent / 100) {
+    if (!config.compact) {
+      return;
+    }
+    uint64_t start = now();
+    trimCohortPages();
+    if (evictedSinceCompaction < config.budgetBytes * config.compactEveryPercent / 100) {
+      stats.compactCycles += now() - start;
       return;
     }
     evictedSinceCompaction = 0;
-    uint64_t start = now();
     compact();
     stats.compactCycles += now() - start;
   }
@@ -1786,6 +1912,7 @@ namespace alaska::vm {
     out.prefetchUsed = stats.prefetchUsed;
     out.majorFaults = stats.majorFaults;
     out.objectsOut = stats.objectsOut;
+    out.recordsOut = stats.recordsOut;
     out.objectsIn = stats.objectsIn;
     out.prefetched = stats.prefetched;
     out.outFrees = stats.outFrees;
@@ -1809,6 +1936,8 @@ namespace alaska::vm {
     VM_PRINT("HAND_STEPS", handSteps);
     VM_PRINT("COLD_MARKS", coldMarks);
     VM_PRINT("EVICT_FAILURES", evictFailures);
+    VM_PRINT("DEFERRED", deferred);
+    VM_PRINT("DEFERRED_OUT", deferredOut);
     VM_PRINT("RECORDS_OUT", recordsOut);
     VM_PRINT("OBJECTS_OUT", objectsOut);
     VM_PRINT("BYTES_OUT", bytesOut);
@@ -1839,7 +1968,10 @@ namespace alaska::vm {
     alaska::printf("%s_BUDGET_KB=%lu\n", prefix, (unsigned long)(config.budgetBytes / 1024));
     alaska::printf("%s_COHORT=%s\n", prefix, cohorts[int(config.cohort)]);
     alaska::printf("%s_COHORT_MAX=%u\n", prefix, config.cohortMax);
+    alaska::printf("%s_DEFER=%u\n", prefix, config.defer);
     alaska::printf("%s_PLACE=%s\n", prefix, config.placeCohort ? "cohort" : "sized");
+    alaska::printf("%s_COHORT_PCT=%lu\n", prefix, (unsigned long)config.cohortPercent);
+    alaska::printf("%s_COHORT_EVICT=%s\n", prefix, config.cohortEvict ? "on" : "off");
     alaska::printf("%s_PAUSE=%lu\n", prefix, (unsigned long)config.pause);
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, config.store == StoreKind::Lz4 ? "lz4" : "copy");
