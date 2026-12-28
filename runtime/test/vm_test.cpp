@@ -257,7 +257,11 @@ TEST_P(VmModel, RandomOperationsKeepEveryByte) {
     std::vector<uint8_t> shadow;
   };
   std::vector<Object> objects;
-  uint64_t state = 12345;
+  // VM_MODEL_SEED and VM_MODEL_STEPS change the run, for longer stress runs by hand.
+  const char *seedText = getenv("VM_MODEL_SEED");
+  const char *stepsText = getenv("VM_MODEL_STEPS");
+  uint64_t state = seedText ? strtoull(seedText, nullptr, 0) : 12345;
+  int steps = stepsText ? atoi(stepsText) : 200000;
   auto next = [&] {
     state ^= state << 13;
     state ^= state >> 7;
@@ -269,7 +273,7 @@ TEST_P(VmModel, RandomOperationsKeepEveryByte) {
     return (next() % 8 == 0) ? 1 + next() % 2000 : 1 + next() % 120;
   };
 
-  for (int step = 0; step < 200000; step++) {
+  for (int step = 0; step < steps; step++) {
     uint64_t op = next() % 100;
     if (objects.empty() || op < 30) {
       size_t size = randomSize();
@@ -331,7 +335,8 @@ INSTANTIATE_TEST_SUITE_P(Configs, VmModel,
                                            "cohort=reach:16,store=lz4",
                                            "cohort=reach:64,store=lz4,compact=off",
                                            "cohort=page,store=copy,prefetch=hot,compact_pct=90",
-                                           "cohort=reach:16,store=lz4,clean=on"));
+                                           "cohort=reach:16,store=lz4,clean=on",
+                                           "cohort=object,store=lz4"));
 
 
 // Accesses as the Yukon hardware does them: a read faults only on INVALID, a write also on
