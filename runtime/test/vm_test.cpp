@@ -336,7 +336,8 @@ INSTANTIATE_TEST_SUITE_P(Configs, VmModel,
                                            "cohort=reach:64,store=lz4,compact=off",
                                            "cohort=page,store=copy,prefetch=hot,compact_pct=90",
                                            "cohort=reach:16,store=lz4,clean=on",
-                                           "cohort=object,store=lz4"));
+                                           "cohort=object,store=lz4",
+                                           "cohort=reach:16,store=lz4,arena=off"));
 
 
 // Accesses as the Yukon hardware does them: a read faults only on INVALID, a write also on

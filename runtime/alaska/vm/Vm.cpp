@@ -81,6 +81,9 @@ namespace alaska::vm {
     uint64_t compactEveryPercent = 50;
     // clean=on | off: keep the record after a swap-in and track writes with NO_WRITE (Vm.hpp).
     bool clean = false;
+    // arena=on | off: records up to 4 KB come from a size-class arena without block headers, or
+    // all records from glibc.
+    bool arena = true;
     // fault_delay: cycles that each major fault waits before its swap-in, as a model of a store
     // in far memory (the transfer time of a remote fetch). 0: the store is local.
     uint64_t faultDelay = 0;
@@ -196,6 +199,8 @@ namespace alaska::vm {
         config.compactEveryPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "slack_pct") == 0) {
         config.slackPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "arena") == 0) {
+        config.arena = strcmp(value, "on") == 0;
       } else if (strcmp(item, "fault_delay") == 0) {
         config.faultDelay = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "clean") == 0) {
@@ -517,26 +522,97 @@ namespace alaska::vm {
   // The store
   //=========================
 
-  // One member of a record. `live` is 0 when the program freed the member while it was out,
-  // or when the member stayed resident (a stale member).
-  struct Member {
-    uint32_t hid;
-    uint16_t sizeClass;
-    uint16_t live;
-  };
-
-  // The bytes of one cohort. The members follow the header, then the payload: the object bytes
-  // in member order, copied or compressed.
+  // The bytes of one cohort. Redis objects average about 50 bytes, so the record is small: an
+  // 8-byte header, then the HID of each member (4 bytes; 0 when the member is no longer in the
+  // record: freed while out, stale, or detached), then the size class of each member (1 byte),
+  // then the payload: the object bytes in member order, copied or compressed. HID 0 is a slab
+  // descriptor entry, never a handle.
   struct Record {
-    uint32_t count;
-    uint32_t live;
-    uint32_t rawBytes;
+    uint16_t count;
+    uint16_t live;
     uint32_t storedBytes;
 
-    Member *members() { return reinterpret_cast<Member *>(this + 1); }
-    char *payload() { return reinterpret_cast<char *>(members() + count); }
-    size_t totalBytes() { return sizeof(Record) + count * sizeof(Member) + storedBytes; }
+    uint32_t *hids() { return reinterpret_cast<uint32_t *>(this + 1); }
+    uint8_t *classes() { return reinterpret_cast<uint8_t *>(hids() + count); }
+    char *payload() { return reinterpret_cast<char *>(classes() + count); }
+
+    static size_t bytesFor(uint32_t count, uint32_t stored) {
+      return sizeof(Record) + count * (sizeof(uint32_t) + sizeof(uint8_t)) + stored;
+    }
+    size_t totalBytes() { return bytesFor(count, storedBytes); }
+
+    // The bytes of the members, uncompressed.
+    uint32_t rawBytes() {
+      uint32_t raw = 0;
+      for (uint32_t i = 0; i < count; i++) {
+        raw += Objects::classSize(classes()[i]);
+      }
+      return raw;
+    }
   };
+
+  static_assert(sizeof(Record) == 8);
+  static_assert(maxMembers <= UINT16_MAX && Objects::classes <= 256);
+
+
+  // The memory of the store. Records up to 4 KB come from an arena with size classes in 16-byte
+  // steps and no header per block: a record knows its own size, so a free needs no lookup.
+  // Larger records come from glibc. With arena=off, every record comes from glibc.
+  static constexpr size_t arenaMaxBytes = 4096;
+  static constexpr size_t arenaChunkBytes = 1 << 20;
+  static void *arenaFree[arenaMaxBytes / 16];
+  static char *arenaCursor = nullptr;
+  static char *arenaEnd = nullptr;
+
+
+  static bool inArena(size_t bytes) { return config.arena && bytes <= arenaMaxBytes; }
+
+
+  // The memory that a record of `bytes` takes: the arena block, or the glibc chunk (an 8-byte
+  // header, 16-byte alignment, 32 bytes at least).
+  static size_t footprint(size_t bytes) {
+    if (inArena(bytes)) {
+      return (bytes + 15) & ~size_t(15);
+    }
+    size_t chunk = (bytes + 8 + 15) & ~size_t(15);
+    return chunk < 32 ? 32 : chunk;
+  }
+
+
+  static void *storeAllocate(size_t bytes) {
+    if (!inArena(bytes)) {
+      return __libc_malloc(bytes);
+    }
+    size_t cls = (bytes + 15) / 16 - 1;
+    if (void *block = arenaFree[cls]) {
+      arenaFree[cls] = *static_cast<void **>(block);
+      return block;
+    }
+    size_t size = (cls + 1) * 16;
+    if (arenaCursor == nullptr || arenaCursor + size > arenaEnd) {
+      void *chunk = mmap(nullptr, arenaChunkBytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (chunk == MAP_FAILED) {
+        return nullptr;
+      }
+      arenaCursor = static_cast<char *>(chunk);
+      arenaEnd = arenaCursor + arenaChunkBytes;
+    }
+    void *block = arenaCursor;
+    arenaCursor += size;
+    return block;
+  }
+
+
+  static void storeRelease(void *block, size_t bytes) {
+    if (!inArena(bytes)) {
+      __libc_free(block);
+      return;
+    }
+    size_t cls = (bytes + 15) / 16 - 1;
+    *static_cast<void **>(block) = arenaFree[cls];
+    arenaFree[cls] = block;
+  }
 
 
   // Records have IDs. An out HTE holds guardBase + id * 16, so the fault handler finds the
@@ -567,9 +643,10 @@ namespace alaska::vm {
 
   static void freeRecord(uint32_t id) {
     Record *record = recordTable[id];
-    storeBytes -= record->totalBytes();
+    size_t bytes = record->totalBytes();
+    storeBytes -= footprint(bytes);
     recordsLive--;
-    __libc_free(record);
+    storeRelease(record, bytes);
     recordTable[id] = reinterpret_cast<Record *>((uintptr_t(recordFreeHead) << 1) | 1);
     recordFreeHead = id;
   }
@@ -583,15 +660,15 @@ namespace alaska::vm {
   }
 
 
-  // The member of a record for an HTE.
-  static Member *memberOf(Record *record, uint64_t *hte) {
-    uint64_t hid = hidOf(hte);
+  // The index of an HTE's member in a record, or -1.
+  static int memberOf(Record *record, uint64_t *hte) {
+    uint32_t hid = uint32_t(hidOf(hte));
     for (uint32_t i = 0; i < record->count; i++) {
-      if (record->members()[i].hid == hid && record->members()[i].live) {
-        return &record->members()[i];
+      if (record->hids()[i] == hid) {
+        return int(i);
       }
     }
-    return nullptr;
+    return -1;
   }
 
 
@@ -609,8 +686,9 @@ namespace alaska::vm {
     }
     recordOfHid[hid] = 0;
     Record *record = recordTable[id];
-    if (Member *member = memberOf(record, hte)) {
-      member->live = 0;
+    int member = memberOf(record, hte);
+    if (member >= 0) {
+      record->hids()[member] = 0;
       record->live--;
       if (record->live == 0) {
         freeRecord(id);
@@ -655,20 +733,20 @@ namespace alaska::vm {
       stored = packed;
     }
 
-    size_t total = sizeof(Record) + cohort.count * sizeof(Member) + stored;
-    auto *record = static_cast<Record *>(__libc_malloc(total));
+    auto *record = static_cast<Record *>(storeAllocate(Record::bytesFor(cohort.count, stored)));
     if (record == nullptr) {
       fatal("the store is out of memory");
     }
-    record->count = cohort.count;
+    record->count = uint16_t(cohort.count);
     record->live = 0;
-    record->rawBytes = raw;
     record->storedBytes = stored;
     memcpy(record->payload(), payload, stored);
 
+    // The members start as not in the record; swapOut adds each one whose HTE it changes.
     for (uint32_t i = 0; i < cohort.count; i++) {
       size_t cls = Objects::sizeClass(Objects::usableSize(addressOf(values[i])));
-      record->members()[i] = {uint32_t(hidOf(cohort.members[i])), uint16_t(cls), 0};
+      record->hids()[i] = 0;
+      record->classes()[i] = uint8_t(cls);
     }
     return record;
   }
@@ -681,7 +759,7 @@ namespace alaska::vm {
     }
     int raw =
         LZ4_decompress_safe(record->payload(), rawImage, record->storedBytes, sizeof(rawImage));
-    if (raw != int(record->rawBytes)) {
+    if (raw != int(record->rawBytes())) {
       fatal("LZ4 decompression failed");
     }
     return rawImage;
@@ -792,13 +870,13 @@ namespace alaska::vm {
         continue;
       }
       invalidateLater(hte);
-      record->members()[i].live = 1;
+      record->hids()[i] = uint32_t(hidOf(hte));
     }
     // No access may use an old translation once its slot is free.
     fence();
 
     for (uint32_t i = 0; i < cohort.count; i++) {
-      if (!record->members()[i].live) {
+      if (record->hids()[i] == 0) {
         continue;
       }
       uint64_t *hte = cohort.members[i];
@@ -818,7 +896,7 @@ namespace alaska::vm {
 
     stats.recordsOut++;
     stats.storedBytesOut += record->storedBytes;
-    storeBytes += record->totalBytes();
+    storeBytes += footprint(record->totalBytes());
     recordsLive++;
     if (storeBytes > storePeak) {
       storePeak = storeBytes;
@@ -902,22 +980,23 @@ namespace alaska::vm {
 
     size_t offset = 0;
     for (uint32_t i = 0; i < record->count; i++) {
-      Member &member = record->members()[i];
-      size_t size = Objects::classSize(member.sizeClass);
+      uint32_t hid = record->hids()[i];
+      uint8_t sizeClass = record->classes()[i];
+      size_t size = Objects::classSize(sizeClass);
       const char *bytes = image + offset;
       offset += size;
-      if (!member.live) {
+      if (hid == 0) {
         continue;
       }
-      uint64_t *hte = hteOf(member.hid);
+      uint64_t *hte = hteOf(hid);
       if (config.clean && load(hte) != outValue(id)) {
         continue;
       }
 
       auto *mapping = reinterpret_cast<MappingSlot *>(hte);
-      void *data = local.objects.tryAllocate(member.sizeClass, mapping);
+      void *data = local.objects.tryAllocate(sizeClass, mapping);
       if (data == nullptr) {
-        data = local.objects.refill(member.sizeClass, mapping);
+        data = local.objects.refill(sizeClass, mapping);
       }
       if (data == nullptr) {
         fatal("no memory for a swap-in");
@@ -1253,11 +1332,11 @@ namespace alaska::vm {
 
     uint32_t id = recordIdOf(value);
     Record *record = recordTable[id];
-    Member *member = memberOf(record, hte);
-    if (member == nullptr) {
+    int member = memberOf(record, hte);
+    if (member < 0) {
       fatal("an out handle is not in its record");
     }
-    member->live = 0;
+    record->hids()[member] = 0;
     record->live--;
     if (record->live == 0) {
       freeRecord(id);
@@ -1301,8 +1380,9 @@ namespace alaska::vm {
     size_t size = 0;
     uint64_t value = load(hte);
     if (stateOf(value) == State::Out) {
-      Member *member = memberOf(recordTable[recordIdOf(value)], hte);
-      size = member ? Objects::classSize(member->sizeClass) : 0;
+      Record *record = recordTable[recordIdOf(value)];
+      int member = memberOf(record, hte);
+      size = member >= 0 ? Objects::classSize(record->classes()[member]) : 0;
     }
     unlock();
     if (size == 0) {
@@ -1365,7 +1445,7 @@ namespace alaska::vm {
               while (now() < until) {
               }
             }
-            makeSpace(recordTable[id]->rawBytes);
+            makeSpace(recordTable[id]->rawBytes());
             swapIn(hte, id);
             maybeCompact();
           }
@@ -1451,6 +1531,7 @@ namespace alaska::vm {
     alaska::printf("%s_COMPACT=%s\n", prefix, config.compact ? "on" : "off");
     alaska::printf("%s_CLEAN=%s\n", prefix, config.clean ? "on" : "off");
     alaska::printf("%s_FAULT_DELAY=%lu\n", prefix, (unsigned long)config.faultDelay);
+    alaska::printf("%s_ARENA=%s\n", prefix, config.arena ? "on" : "off");
     alaska::printf("%s_RECORDS_LIVE=%lu\n", prefix, (unsigned long)recordsLive);
   }
 
