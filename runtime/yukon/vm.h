@@ -42,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #if !defined(__riscv) || defined(ALASKA_YUKON_NO_HARDWARE)
@@ -237,8 +238,41 @@ namespace yukon_vm {
   }
 
 
+  // SIGUSR2 prints where the thread that gets it runs: the program counter, the return address
+  // and the stack pointer, and on the first call the executable mappings, so that the addresses
+  // map to offsets in the binaries. /test/memrun.sh sends it before it kills a run that is
+  // too long.
+  static void dumpHandler(int, siginfo_t *, void *context) {
+    static int calls = 0;
+    auto *uc = static_cast<ucontext_t *>(context);
+    char line[160];
+    int n = snprintf(line, sizeof(line), "YUKON_VM_DUMP pc=%lx ra=%lx sp=%lx tid=%ld\n",
+                     (unsigned long)uc->uc_mcontext.__gregs[REG_PC],
+                     (unsigned long)uc->uc_mcontext.__gregs[REG_RA],
+                     (unsigned long)uc->uc_mcontext.__gregs[REG_SP], (long)gettid());
+    write(1, line, n);
+    if (calls++ > 0) {
+      return;
+    }
+    int maps = open("/proc/self/maps", O_RDONLY);
+    char buffer[4096];
+    ssize_t got;
+    while (maps >= 0 && (got = read(maps, buffer, sizeof(buffer))) > 0) {
+      write(1, buffer, got);
+    }
+    if (maps >= 0) {
+      close(maps);
+    }
+  }
+
+
   static void __attribute__((constructor)) init(void) {
     realSigaction = (SigactionFn)dlsym(RTLD_NEXT, "sigaction");
+    struct sigaction dump = {};
+    dump.sa_sigaction = dumpHandler;
+    sigemptyset(&dump.sa_mask);
+    dump.sa_flags = SA_SIGINFO;
+    realSigaction(SIGUSR2, &dump, nullptr);
     alaska::vm::init("YUKON_VM");
     if (!alaska::vm::active) {
       return;
