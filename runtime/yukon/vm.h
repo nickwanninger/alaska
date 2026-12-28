@@ -238,10 +238,10 @@ namespace yukon_vm {
   }
 
 
-  // SIGUSR2 prints where the thread that gets it runs: the program counter, the return address
+  // SIGXCPU prints where the thread that gets it runs: the program counter, the return address
   // and the stack pointer, and on the first call the executable mappings, so that the addresses
   // map to offsets in the binaries. /test/memrun.sh sends it before it kills a run that is
-  // too long.
+  // too long. Redis installs handlers for SIGUSR1 and SIGUSR2, so the dump cannot use them.
   static void dumpHandler(int, siginfo_t *, void *context) {
     static int calls = 0;
     auto *uc = static_cast<ucontext_t *>(context);
@@ -272,7 +272,7 @@ namespace yukon_vm {
     dump.sa_sigaction = dumpHandler;
     sigemptyset(&dump.sa_mask);
     dump.sa_flags = SA_SIGINFO;
-    realSigaction(SIGUSR2, &dump, nullptr);
+    realSigaction(SIGXCPU, &dump, nullptr);
     alaska::vm::init("YUKON_VM");
     if (!alaska::vm::active) {
       return;
