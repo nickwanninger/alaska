@@ -21,6 +21,7 @@
 // take the lock: it clears the invalid bit with a CAS, and a swap-out that races with it sees
 // its CAS fail and keeps the object resident.
 
+#include <alaska/vm/CohortPage.hpp>
 #include <alaska/vm/Vm.hpp>
 
 #include <alaska/alloc/Region.hpp>
@@ -52,7 +53,7 @@ namespace alaska::vm {
   // Configuration and counters
   //=========================
 
-  enum class CohortKind { Object, Page, Reach };
+  enum class CohortKind { Object, Page, Reach, Near };
   enum class StoreKind { Copy, Lz4 };
 
   // The keys of ALASKA_VM / YUKON_VM.
@@ -61,9 +62,14 @@ namespace alaska::vm {
     uint64_t budgetBytes = 0;
     // low_pct: an eviction stops when the resident bytes are at this percent of the budget.
     uint64_t lowPercent = 95;
-    // cohort=object | page | reach:N
+    // cohort=object | page | reach:N | near:N
     CohortKind cohort = CohortKind::Reach;
     uint32_t cohortMax = 16;
+    // place=sized | cohort: where a swap-in puts objects. sized: in the size-class pages of the
+    // allocator. cohort: in cohort pages, which also give the cohort of their objects.
+    bool placeCohort = false;
+    // pause: with place=cohort, this many program cycles without a placement end a group.
+    uint64_t pause = 20000;
     // store=copy | lz4
     StoreKind store = StoreKind::Lz4;
     // prefetch=cold | hot: the state of the objects that a swap-in brings with the faulting
@@ -112,6 +118,8 @@ namespace alaska::vm {
     uint64_t pagesReleased;
     uint64_t objectsMoved;
     uint64_t bytesMoved;
+    uint64_t promotions;  // first uses that moved an object off a staging page
+    uint64_t groups;      // groups that a pause or a full page started
     // Cycles (rdcycle on RISC-V, the TSC on x86) in each part of the VM.
     uint64_t cleanOut;     // objects that left without a copy (clean=on)
     uint64_t writeFaults;  // first writes to clean objects (clean=on)
@@ -176,10 +184,17 @@ namespace alaska::vm {
         } else if (strncmp(value, "reach:", 6) == 0) {
           config.cohort = CohortKind::Reach;
           config.cohortMax = strtoul(value + 6, nullptr, 0);
+        } else if (strncmp(value, "near:", 5) == 0) {
+          config.cohort = CohortKind::Near;
+          config.cohortMax = strtoul(value + 5, nullptr, 0);
         } else {
           alaska::printf("VM: unknown cohort '%s'\n", value);
           return false;
         }
+      } else if (strcmp(item, "place") == 0) {
+        config.placeCohort = strcmp(value, "cohort") == 0;
+      } else if (strcmp(item, "pause") == 0) {
+        config.pause = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "store") == 0) {
         if (strcmp(value, "copy") == 0) {
           config.store = StoreKind::Copy;
@@ -372,6 +387,139 @@ namespace alaska::vm {
 
 
   //=========================
+  // Cohort pages
+  //=========================
+
+  // With place=cohort, a swap-in does not use the size-class pages. The faulting object goes to
+  // the end of the open Used page. The other members go to the open Staging page, and move to
+  // the Used page when the program uses them. So the order of a Used page is the order in which
+  // the program came back to its objects, and objects that it does not use do not join it.
+  // Compaction appends to its own two pages, so it does not mix its objects into that order.
+  enum Stream { Used, Staging, PackedUsed, PackedStaging, streams };
+
+  static CohortPage *openPages[streams];
+  static CohortPage *cohortPages = nullptr;  // the list of all cohort pages
+  static uint64_t cohortPageCount = 0;
+
+  // One bit per page of the page range: set for cohort pages. It tells the two page kinds apart.
+  static constexpr uint64_t pageRangePages = alloc::pageRangeBytes / alloc::pageBytes;
+  static uint64_t isCohort[pageRangePages / 64];
+
+
+  static bool onCohortPage(const void *data) {
+    uint64_t index = (reinterpret_cast<uintptr_t>(data) - alloc::pageRangeBase) / alloc::pageBytes;
+    return (__atomic_load_n(&isCohort[index / 64], __ATOMIC_ACQUIRE) >> (index % 64)) & 1;
+  }
+
+
+  static void markCohortPage(CohortPage *page, bool set) {
+    uint64_t index = (reinterpret_cast<uintptr_t>(page) - alloc::pageRangeBase) / alloc::pageBytes;
+    uint64_t mask = 1UL << (index % 64);
+    if (set) {
+      __atomic_fetch_or(&isCohort[index / 64], mask, __ATOMIC_RELEASE);
+    } else {
+      __atomic_fetch_and(&isCohort[index / 64], ~mask, __ATOMIC_RELEASE);
+    }
+  }
+
+
+  // The size class and the slot size of the resident object at `data`, on either page kind.
+  static size_t classAt(const void *data) {
+    return onCohortPage(data) ? CohortPage::classOf(data)
+                              : Objects::sizeClass(Objects::usableSize(data));
+  }
+
+
+  static size_t sizeAt(const void *data) { return Objects::classSize(classAt(data)); }
+
+
+  static void releaseCohortPage(CohortPage *page) {
+    if (page->previous) {
+      page->previous->next = page->next;
+    } else {
+      cohortPages = page->next;
+    }
+    if (page->next) {
+      page->next->previous = page->previous;
+    }
+    cohortPageCount--;
+    markCohortPage(page, false);
+    alloc::releasePage(page);
+  }
+
+
+  // Take a new open page for `stream`. The old one stays in the list, or goes back to the system
+  // if all its objects left while it was open.
+  static void openCohortPage(Stream stream) {
+    CohortPage *old = openPages[stream];
+    if (old != nullptr && old->liveBytes == 0) {
+      releaseCohortPage(old);
+    }
+
+    auto *page = static_cast<CohortPage *>(alloc::reservePage());
+    if (page == nullptr) {
+      fatal("no memory for a cohort page");
+    }
+    page->init(stream == Staging || stream == PackedStaging);
+    page->next = cohortPages;
+    if (cohortPages) {
+      cohortPages->previous = page;
+    }
+    cohortPages = page;
+    cohortPageCount++;
+    markCohortPage(page, true);
+    openPages[stream] = page;
+  }
+
+
+  static void *appendTo(Stream stream, uint64_t *hte, size_t cls, bool newGroup) {
+    auto *mapping = reinterpret_cast<MappingSlot *>(hte);
+    if (openPages[stream] != nullptr) {
+      if (void *data = openPages[stream]->append(mapping, cls, newGroup)) {
+        return data;
+      }
+    }
+    openCohortPage(stream);
+    return openPages[stream]->append(mapping, cls, true);
+  }
+
+
+  static void removeFromCohortPage(void *data) {
+    CohortPage *page = CohortPage::of(data);
+    if (!page->remove(data)) {
+      return;
+    }
+    for (CohortPage *open : openPages) {
+      if (open == page) {
+        return;
+      }
+    }
+    releaseCohortPage(page);
+  }
+
+
+  // The cycles that the program ran: the clock without the work of the VM.
+  static uint64_t programClock() {
+    return now() - (stats.evictCycles + stats.swapInCycles + stats.compactCycles);
+  }
+
+
+  // The program clock at the last placement on the Used page.
+  static uint64_t lastPlacement = 0;
+
+
+  // Append an object that the program uses now. A pause since the last one starts a group.
+  static void *appendUsed(uint64_t *hte, size_t cls) {
+    bool paused = programClock() - lastPlacement > config.pause;
+    if (paused) {
+      stats.groups++;
+    }
+    return appendTo(Used, hte, cls, paused);
+  }
+
+
+
+  //=========================
   // Cohorts
   //=========================
 
@@ -395,7 +543,7 @@ namespace alaska::vm {
 
     // Add a resident object. Returns false if the cohort is full.
     bool add(uint64_t *hte, uint64_t value) {
-      size_t size = Objects::usableSize(addressOf(value));
+      size_t size = sizeAt(addressOf(value));
       if (count == maxMembers || bytes + size > maxCohortBytes) {
         return false;
       }
@@ -471,7 +619,7 @@ namespace alaska::vm {
       }
 
       auto *words = static_cast<uint64_t *>(addressOf(value));
-      size_t count = Objects::usableSize(words) / sizeof(uint64_t);
+      size_t count = sizeAt(words) / sizeof(uint64_t);
       for (size_t i = 0; i < count && seen < limit; i++) {
         uint64_t *hte = hteOfWord(words[i]);
         if (hte == nullptr) {
@@ -499,10 +647,71 @@ namespace alaska::vm {
   }
 
 
+  // cohort=near:N: the nearest cold objects by handle ID, at most 2N entries away on each side.
+  // The IDs of a slab are handed out in order, so for objects that live long this is close to the
+  // order of allocation. The walk reads the handle table only, 8 entries in a cache line.
+  static void gatherNear(Cohort &cohort, uint64_t *victim) {
+    uintptr_t slab = reinterpret_cast<uintptr_t>(victim) & ~(alloc::slabBytes - 1);
+    auto *first = reinterpret_cast<uint64_t *>(slab) + firstEntry;
+    auto *end = reinterpret_cast<uint64_t *>(
+        alloc::Slab::of(reinterpret_cast<MappingSlot *>(victim))->cursor);
+
+    // Half of the members can come from before the victim, and the rest from after it.
+    for (int step = -1; step <= 1; step += 2) {
+      uint32_t limit = step < 0 ? 1 + config.cohortMax / 2 : config.cohortMax;
+      uint64_t *hte = victim;
+      for (uint32_t visited = 0; visited < 2 * config.cohortMax && cohort.count < limit;
+           visited++) {
+        hte += step;
+        if (hte < first || hte >= end) {
+          break;
+        }
+        uint64_t value = load(hte);
+        if (isLive(hte, value) && stateOf(value) == State::Cold && !cohort.add(hte, value)) {
+          return;
+        }
+      }
+    }
+  }
+
+
+  // The cohort of a victim on a cohort page, for every cohort policy: the nearest cold objects of
+  // its group in address order. The walk reads the page and the handle table entries of the
+  // neighbors.
+  static void gatherGroup(Cohort &cohort, uint64_t *victim) {
+    void *start = addressOf(load(victim));
+    CohortPage *page = CohortPage::of(start);
+    uint8_t group = CohortPage::groupOf(start);
+
+    for (int side = 0; side < 2; side++) {
+      bool forward = side == 1;
+      uint32_t limit = forward ? config.cohortMax : 1 + config.cohortMax / 2;
+      void *data = start;
+      for (uint32_t visited = 0; visited < 2 * config.cohortMax && cohort.count < limit;
+           visited++) {
+        data = forward ? page->after(data) : page->before(data);
+        if (data == nullptr || CohortPage::groupOf(data) != group) {
+          break;
+        }
+        uint64_t *hte = CohortPage::entryOf(data);
+        uint64_t value = load(hte);
+        if (stateOf(value) == State::Cold && !cohort.add(hte, value)) {
+          return;
+        }
+      }
+    }
+  }
+
+
   static void gather(Cohort &cohort, uint64_t *victim) {
     cohort.count = 0;
     cohort.bytes = 0;
     cohort.add(victim, load(victim));
+
+    if (onCohortPage(addressOf(load(victim)))) {
+      gatherGroup(cohort, victim);
+      return;
+    }
 
     switch (config.cohort) {
       case CohortKind::Object:
@@ -512,6 +721,9 @@ namespace alaska::vm {
         break;
       case CohortKind::Reach:
         gatherReach(cohort, victim);
+        break;
+      case CohortKind::Near:
+        gatherNear(cohort, victim);
         break;
     }
   }
@@ -709,7 +921,7 @@ namespace alaska::vm {
     uint32_t raw = 0;
     for (uint32_t i = 0; i < cohort.count; i++) {
       void *data = addressOf(values[i]);
-      size_t size = Objects::usableSize(data);
+      size_t size = sizeAt(data);
       memcpy(rawImage + raw, data, size);
       raw += size;
     }
@@ -744,7 +956,7 @@ namespace alaska::vm {
 
     // The members start as not in the record; swapOut adds each one whose HTE it changes.
     for (uint32_t i = 0; i < cohort.count; i++) {
-      size_t cls = Objects::sizeClass(Objects::usableSize(addressOf(values[i])));
+      size_t cls = classAt(addressOf(values[i]));
       record->hids()[i] = 0;
       record->classes()[i] = uint8_t(cls);
     }
@@ -776,6 +988,10 @@ namespace alaska::vm {
 
   // Give an object slot back to its page. The mapping stays live.
   static void releaseSlot(void *data) {
+    if (onCohortPage(data)) {
+      removeFromCohortPage(data);
+      return;
+    }
     auto &objects = cache().objects;
     if (!objects.tryRelease(data)) {
       objects.releaseSlow(data);
@@ -794,7 +1010,7 @@ namespace alaska::vm {
     invalidate(hte);
 
     void *data = addressOf(cold);
-    size_t size = Objects::usableSize(data);
+    size_t size = sizeAt(data);
     releaseSlot(data);
     __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
     stats.objectsOut++;
@@ -881,7 +1097,7 @@ namespace alaska::vm {
       }
       uint64_t *hte = cohort.members[i];
       void *data = addressOf(values[i]);
-      size_t size = Objects::usableSize(data);
+      size_t size = sizeAt(data);
       releaseSlot(data);
       __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
 
@@ -965,6 +1181,40 @@ namespace alaska::vm {
   }
 
 
+  // A slot in the size-class pages of the calling thread's cache.
+  static void *allocateSized(uint64_t *hte, size_t cls) {
+    auto &objects = cache().objects;
+    auto *mapping = reinterpret_cast<MappingSlot *>(hte);
+    void *data = objects.tryAllocate(cls, mapping);
+    if (data == nullptr) {
+      data = objects.refill(cls, mapping);
+    }
+    if (data == nullptr) {
+      fatal("no memory for an object slot");
+    }
+    return data;
+  }
+
+
+  // The first use of an object on a staging page: move it to the Used page and make it hot.
+  // `cold` is its HTE value. The object was cold since its swap-in, so no HTLB entry lets the
+  // program write it during the copy. The caller holds the lock.
+  static void promote(uint64_t *hte, uint64_t cold) {
+    void *data = addressOf(cold);
+    size_t cls = CohortPage::classOf(data);
+    void *target = appendUsed(hte, cls);
+    memcpy(target, data, Objects::classSize(cls));
+
+    uint64_t hot = reinterpret_cast<uintptr_t>(target) | (cold & hteNoWrite);
+    __atomic_store_n(hte, hot, __ATOMIC_RELEASE);
+    invalidateLater(hte);
+    fence();
+    removeFromCohortPage(data);
+    stats.promotions++;
+    lastPlacement = programClock();
+  }
+
+
   // Bring the record of `faulting` back. The faulting object becomes hot; the other members
   // are prefetches and become cold or hot (config.prefetchCold). With clean=on, the record
   // stays: its members become clean, and members that are resident already stay as they are.
@@ -975,10 +1225,10 @@ namespace alaska::vm {
     const char *image = readRecord(record);
     stats.readCycles += now() - readStart;
 
-    auto &local = cache();
-    alaska::RuntimeCache::OwnerPolicy::attach(local);
+    alaska::RuntimeCache::OwnerPolicy::attach(cache());
 
     size_t offset = 0;
+    bool firstStaged = true;
     for (uint32_t i = 0; i < record->count; i++) {
       uint32_t hid = record->hids()[i];
       uint8_t sizeClass = record->classes()[i];
@@ -993,13 +1243,14 @@ namespace alaska::vm {
         continue;
       }
 
-      auto *mapping = reinterpret_cast<MappingSlot *>(hte);
-      void *data = local.objects.tryAllocate(sizeClass, mapping);
-      if (data == nullptr) {
-        data = local.objects.refill(sizeClass, mapping);
-      }
-      if (data == nullptr) {
-        fatal("no memory for a swap-in");
+      void *data;
+      if (!config.placeCohort) {
+        data = allocateSized(hte, sizeClass);
+      } else if (hte == faulting) {
+        data = appendUsed(hte, sizeClass);
+      } else {
+        data = appendTo(Staging, hte, sizeClass, firstStaged);
+        firstStaged = false;
       }
       memcpy(data, bytes, size);
 
@@ -1027,6 +1278,7 @@ namespace alaska::vm {
       freeRecord(id);
     }
     stats.swapInCycles += now() - start;
+    lastPlacement = programClock();
   }
 
 
@@ -1043,6 +1295,78 @@ namespace alaska::vm {
   //
   // Compaction works on the pages of the calling thread's cache. It needs the SizedPage layout
   // to find the live objects of a page.
+
+  // Move the object at `data` to the slot that `place(hte)` returns. It keeps its state.
+  template <class Place>
+  static void moveObject(uint64_t *hte, void *data, Place place) {
+    size_t size = sizeAt(data);
+
+    while (true) {
+      uint64_t value = load(hte);
+      if (!isLive(hte, value) || addressOf(value) != data) {
+        // The program freed the object.
+        return;
+      }
+
+      uint64_t cold = value | hteInvalid;
+      if (stateOf(value) == State::Hot) {
+        if (!swap(hte, value, cold)) {
+          continue;
+        }
+        invalidate(hte);
+      }
+
+      void *target = place(hte);
+      memcpy(target, data, size);
+
+      uint64_t moved = (value & ~HTE_MASK_POINTER) | reinterpret_cast<uintptr_t>(target);
+      if (swap(hte, cold, moved)) {
+        invalidate(hte);
+        stats.objectsMoved++;
+        stats.bytesMoved += size;
+        return;
+      }
+      releaseSlot(target);
+    }
+  }
+
+
+  // Move the objects of sparse cohort pages to the packed pages, in address order, until the
+  // object pages need at most `target` bytes. The order and the groups of a page stay the same.
+  static void compactCohortPages(uint64_t target) {
+    CohortPage *page = cohortPages;
+    while (page != nullptr && alloc::pagesInUse() * alloc::pageBytes > target) {
+      CohortPage *next = page->next;
+      bool open = false;
+      for (CohortPage *candidate : openPages) {
+        open |= candidate == page;
+      }
+      if (open || page->liveBytes * 100 >= alloc::pageBytes * config.compactPercent) {
+        page = next;
+        continue;
+      }
+
+      Stream stream = page->staging ? PackedStaging : PackedUsed;
+      int lastGroup = -1;
+      void *data = page->first();
+      while (data != nullptr) {
+        void *following = page->after(data);
+        int group = CohortPage::groupOf(data);
+        size_t cls = CohortPage::classOf(data);
+        moveObject(CohortPage::entryOf(data), data, [&](uint64_t *hte) {
+          return appendTo(stream, hte, cls, group != lastGroup);
+        });
+        lastGroup = group;
+        // The last object of the page releases it.
+        removeFromCohortPage(data);
+        data = following;
+      }
+      stats.pagesReleased++;
+      // The moves can fill a packed page and release it, if all its objects left before.
+      page = next != nullptr && onCohortPage(next) ? next : nullptr;
+    }
+  }
+
 
 #if !defined(ALASKA_PAGE_LAYOUT_PACKED)
   // The HTE of the live object in a SizedPage slot, or null if the slot is free.
@@ -1062,49 +1386,6 @@ namespace alaska::vm {
   }
 
 
-  // Move the object at `data` to a slot in another page of the cache.
-  static void moveObject(uint64_t *hte, void *data, size_t sizeClass) {
-    auto &objects = cache().objects;
-    auto *mapping = reinterpret_cast<MappingSlot *>(hte);
-    size_t size = Objects::classSize(sizeClass);
-
-    while (true) {
-      uint64_t value = load(hte);
-      if (!isLive(hte, value) || addressOf(value) != data) {
-        // The program freed the object.
-        return;
-      }
-
-      uint64_t cold = value | hteInvalid;
-      if (stateOf(value) == State::Hot) {
-        if (!swap(hte, value, cold)) {
-          continue;
-        }
-        invalidate(hte);
-      }
-
-      void *target = objects.tryAllocate(sizeClass, mapping);
-      if (target == nullptr) {
-        target = objects.refill(sizeClass, mapping);
-      }
-      if (target == nullptr) {
-        fatal("no memory for a move");
-      }
-      memcpy(target, data, size);
-
-      // The object keeps its state: a hot object becomes hot again.
-      uint64_t moved = (value & ~HTE_MASK_POINTER) | reinterpret_cast<uintptr_t>(target);
-      if (swap(hte, cold, moved)) {
-        invalidate(hte);
-        stats.objectsMoved++;
-        stats.bytesMoved += size;
-        return;
-      }
-      releaseSlot(target);
-    }
-  }
-
-
   // Move every live object off `page`. The page is not in its owner list any more, so no
   // allocation can choose it.
   static void evacuate(alloc::SizedPage *page) {
@@ -1112,7 +1393,11 @@ namespace alaska::vm {
     for (uintptr_t slot = uintptr_t(page) + alloc::SizedPage::firstSlot; slot < page->cursor;
          slot += stride) {
       if (uint64_t *hte = liveSlot(slot)) {
-        moveObject(hte, reinterpret_cast<void *>(slot + sizeof(alloc::Slot)), page->sizeClass);
+        size_t cls = page->sizeClass;
+        moveObject(hte, reinterpret_cast<void *>(slot + sizeof(alloc::Slot)),
+                   [cls](uint64_t *entry) {
+                     return allocateSized(entry, cls);
+                   });
       }
     }
   }
@@ -1169,11 +1454,16 @@ namespace alaska::vm {
   static void compact() {
     auto &objects = cache().objects;
     uint64_t target = config.budgetBytes * (100 + config.slackPercent) / 100;
+    if (alloc::pagesInUse() * alloc::pageBytes <= target) {
+      return;
+    }
+    stats.compactions++;
+
+    compactCohortPages(target);
     uint64_t pageMemory = alloc::pagesInUse() * alloc::pageBytes;
     if (pageMemory <= target) {
       return;
     }
-    stats.compactions++;
 
     // The free slot bytes of each class, in the pages that stay.
     static uint64_t spare[Objects::classes];
@@ -1309,7 +1599,7 @@ namespace alaska::vm {
   bool release(void *handle) {
     auto *hte = reinterpret_cast<uint64_t *>(alaska::Mapping::from_handle(handle));
     uint64_t value = load(hte);
-    if (stateOf(value) != State::Out) {
+    if (stateOf(value) != State::Out && !onCohortPage(addressOf(value))) {
       size_t size = Objects::usableSize(addressOf(value));
       __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
       if (config.clean && recordOfHid[hidOf(hte)] != 0) {
@@ -1322,6 +1612,18 @@ namespace alaska::vm {
 
     lock();
     value = load(hte);
+    if (stateOf(value) != State::Out && onCohortPage(addressOf(value))) {
+      // The allocator does not know cohort pages, so the VM frees the slot and the mapping.
+      void *data = addressOf(value);
+      __atomic_fetch_sub(&residentBytes, int64_t(sizeAt(data)), __ATOMIC_RELAXED);
+      if (config.clean) {
+        detach(hte);
+      }
+      removeFromCohortPage(data);
+      cache().handles.release(reinterpret_cast<MappingSlot *>(hte));
+      unlock();
+      return true;
+    }
     if (stateOf(value) != State::Out) {
       // A swap-in ran between the two loads.
       unlock();
@@ -1370,24 +1672,28 @@ namespace alaska::vm {
   }
 
 
-  size_t outSize(void *handle) {
+  size_t usableSize(void *handle) {
     auto *hte = reinterpret_cast<uint64_t *>(alaska::Mapping::from_handle(handle));
-    if (stateOf(load(hte)) != State::Out) {
-      return 0;
+    uint64_t value = load(hte);
+    if (stateOf(value) != State::Out && !onCohortPage(addressOf(value))) {
+      return Objects::usableSize(addressOf(value));
     }
 
+    // Under the lock, no other thread can bring the object back or move it.
     lock();
-    size_t size = 0;
-    uint64_t value = load(hte);
+    value = load(hte);
+    size_t size;
     if (stateOf(value) == State::Out) {
       Record *record = recordTable[recordIdOf(value)];
       int member = memberOf(record, hte);
-      size = member >= 0 ? Objects::classSize(record->classes()[member]) : 0;
+      if (member < 0) {
+        fatal("an out handle is not in its record");
+      }
+      size = Objects::classSize(record->classes()[member]);
+    } else {
+      size = sizeAt(addressOf(value));
     }
     unlock();
-    if (size == 0) {
-      return Objects::usableSize(addressOf(load(hte)));
-    }
     return size;
   }
 
@@ -1424,10 +1730,20 @@ namespace alaska::vm {
           return true;
 
         case State::Cold:
-          if (!swap(hte, value, value & ~(hteInvalid | htePrefetched))) {
-            continue;
+          if (onCohortPage(addressOf(value)) && CohortPage::of(addressOf(value))->staging) {
+            lock();
+            if (load(hte) != value) {
+              unlock();
+              continue;
+            }
+            promote(hte, value);
+            unlock();
+          } else {
+            if (!swap(hte, value, value & ~(hteInvalid | htePrefetched))) {
+              continue;
+            }
+            invalidate(hte);
           }
-          invalidate(hte);
           __atomic_fetch_add(&stats.minorFaults, 1, __ATOMIC_RELAXED);
           if (value & htePrefetched) {
             __atomic_fetch_add(&stats.prefetchUsed, 1, __ATOMIC_RELAXED);
@@ -1473,6 +1789,7 @@ namespace alaska::vm {
     out.objectsIn = stats.objectsIn;
     out.prefetched = stats.prefetched;
     out.outFrees = stats.outFrees;
+    out.promotions = stats.promotions;
     out.cleanOut = stats.cleanOut;
     out.writeFaults = stats.writeFaults;
     out.residentBytes = __atomic_load_n(&residentBytes, __ATOMIC_RELAXED);
@@ -1506,6 +1823,8 @@ namespace alaska::vm {
     VM_PRINT("PAGES_RELEASED", pagesReleased);
     VM_PRINT("OBJECTS_MOVED", objectsMoved);
     VM_PRINT("BYTES_MOVED", bytesMoved);
+    VM_PRINT("PROMOTIONS", promotions);
+    VM_PRINT("GROUPS", groups);
     VM_PRINT("CLEAN_OUT", cleanOut);
     VM_PRINT("WRITE_FAULTS", writeFaults);
     VM_PRINT("EVICT_CYCLES", evictCycles);
@@ -1516,10 +1835,13 @@ namespace alaska::vm {
     VM_PRINT("READ_CYCLES", readCycles);
 #undef VM_PRINT
 
-    static const char *const cohorts[] = {"object", "page", "reach"};
+    static const char *const cohorts[] = {"object", "page", "reach", "near"};
     alaska::printf("%s_BUDGET_KB=%lu\n", prefix, (unsigned long)(config.budgetBytes / 1024));
     alaska::printf("%s_COHORT=%s\n", prefix, cohorts[int(config.cohort)]);
     alaska::printf("%s_COHORT_MAX=%u\n", prefix, config.cohortMax);
+    alaska::printf("%s_PLACE=%s\n", prefix, config.placeCohort ? "cohort" : "sized");
+    alaska::printf("%s_PAUSE=%lu\n", prefix, (unsigned long)config.pause);
+    alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, config.store == StoreKind::Lz4 ? "lz4" : "copy");
     alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
     alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix,

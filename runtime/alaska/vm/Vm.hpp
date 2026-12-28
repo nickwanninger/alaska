@@ -37,6 +37,11 @@
 // it hot again. A cold handle that the hand reaches is a victim. The hand moves only when the
 // runtime must evict.
 //
+// Placement decides which objects share a cohort. With place=cohort, a swap-in puts objects on
+// cohort pages (CohortPage.hpp) in the order in which the program uses them, and a victim on such
+// a page leaves with its cold neighbors. An object on a size-class page (new, or place=sized)
+// gets its cohort from the policy cohort=.
+//
 // The VM never accesses memory through a handle, so a handle fault cannot occur in it.
 //
 // Configuration: ALASKA_VM (or YUKON_VM in libyukon), for example
@@ -86,16 +91,16 @@ namespace alaska::vm {
   // and count it as resident.
   void reserve(size_t bytes);
 
-  // Free the object of a live base handle. Returns true if the VM freed it (the object was
-  // out); otherwise the allocator must free it, and this call already removed its bytes from
-  // the resident count.
+  // Free the object of a live base handle. Returns true if the VM freed it (the object was out
+  // or on a cohort page); otherwise the allocator must free it, and this call already removed its
+  // bytes from the resident count.
   bool release(void *handle);
 
   // The object address of a live handle. An out object is swapped in first.
   void *resident(void *handle);
 
-  // The slot size of an out object, or 0 if the object is resident.
-  size_t outSize(void *handle);
+  // The slot size of the object of a live handle, in any state. It does not swap the object in.
+  size_t usableSize(void *handle);
 
 
   //=========================
@@ -127,6 +132,7 @@ namespace alaska::vm {
     uint64_t objectsIn;
     uint64_t prefetched;
     uint64_t outFrees;
+    uint64_t promotions;
     uint64_t cleanOut;
     uint64_t writeFaults;
     int64_t residentBytes;

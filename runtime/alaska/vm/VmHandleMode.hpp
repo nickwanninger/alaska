@@ -49,9 +49,7 @@ namespace alaska::vm {
 
     static size_t usableSize(void *pointer) {
       if (vm::active) {
-        if (size_t size = vm::outSize(pointer)) {
-          return size;
-        }
+        return vm::usableSize(pointer);
       }
       return Base::usableSize(pointer);
     }

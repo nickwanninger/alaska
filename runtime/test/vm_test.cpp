@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <alaska/vm/CohortPage.hpp>
 #include <alaska/vm/Vm.hpp>
 #include <rt/Allocator.hpp>
 
@@ -140,7 +141,9 @@ TEST_P(VmTest, ReallocOfOutObjectCopiesItsBytes) {
 INSTANTIATE_TEST_SUITE_P(Cohorts, VmTest,
                          ::testing::Values("cohort=object,store=copy", "cohort=object,store=lz4",
                                            "cohort=page,store=lz4", "cohort=reach:16,store=lz4",
-                                           "cohort=reach:16,store=copy,prefetch=hot"));
+                                           "cohort=reach:16,store=copy,prefetch=hot",
+                                           "cohort=near:16,store=lz4",
+                                           "cohort=near:16,store=lz4,place=cohort"));
 
 
 // A list node holds the handle of the next node.
@@ -327,17 +330,28 @@ TEST_P(VmModel, RandomOperationsKeepEveryByte) {
   if (strstr(GetParam(), "object") == nullptr) {
     EXPECT_GT(counters.prefetched, 0u);
   }
+  if (strstr(GetParam(), "place=cohort") != nullptr && strstr(GetParam(), "object") == nullptr) {
+    EXPECT_GT(counters.promotions, 0u);
+  }
+  if (getenv("VM_MODEL_STATS")) {
+    vm::printStats("MODEL", false);
+  }
   ASSERT_TRUE(vm::configure("budget_kb=0"));
 }
 
-INSTANTIATE_TEST_SUITE_P(Configs, VmModel,
-                         ::testing::Values("cohort=object,store=copy", "cohort=page,store=lz4",
-                                           "cohort=reach:16,store=lz4",
-                                           "cohort=reach:64,store=lz4,compact=off",
-                                           "cohort=page,store=copy,prefetch=hot,compact_pct=90",
-                                           "cohort=reach:16,store=lz4,clean=on",
-                                           "cohort=object,store=lz4",
-                                           "cohort=reach:16,store=lz4,arena=off"));
+INSTANTIATE_TEST_SUITE_P(
+    Configs, VmModel,
+    ::testing::Values("cohort=object,store=copy", "cohort=page,store=lz4",
+                      "cohort=reach:16,store=lz4", "cohort=reach:64,store=lz4,compact=off",
+                      "cohort=page,store=copy,prefetch=hot,compact_pct=90",
+                      "cohort=reach:16,store=lz4,clean=on", "cohort=object,store=lz4",
+                      "cohort=reach:16,store=lz4,arena=off", "cohort=near:16,store=lz4",
+                      "cohort=near:16,store=lz4,place=cohort",
+                      "cohort=reach:16,store=lz4,place=cohort,pause=0",
+                      "cohort=reach:64,store=copy,place=cohort,compact=off",
+                      "cohort=object,store=lz4,place=cohort,compact_pct=90",
+                      "cohort=near:16,store=lz4,place=cohort,prefetch=hot",
+                      "cohort=near:16,store=lz4,place=cohort,clean=on"));
 
 
 // Accesses as the Yukon hardware does them: a read faults only on INVALID, a write also on
@@ -396,4 +410,99 @@ TEST(VmClean, ReadOnlyObjectsLeaveWithoutCopy) {
   }
   EXPECT_EQ(vm::snapshot().storeBytes, 0u);
   ASSERT_TRUE(vm::configure("budget_kb=0"));
+}
+
+
+// The order, the holes and the groups of a cohort page.
+TEST(CohortPage, WalksLiveObjectsInOrder) {
+  alignas(alloc::pageBytes) static unsigned char memory[alloc::pageBytes];
+  memset(memory, 0, sizeof(memory));
+  auto *page = reinterpret_cast<vm::CohortPage *>(memory);
+  page->init(false);
+  EXPECT_EQ(page->first(), nullptr);
+
+  // Objects of mixed classes until the page is full; every fifth one starts a group.
+  std::vector<void *> objects;
+  while (true) {
+    size_t cls = objects.size() % 13;
+    auto *entry = reinterpret_cast<alloc::MappingSlot *>(alloc::slabBase + 8 * objects.size());
+    void *data = page->append(entry, cls, objects.size() % 5 == 0);
+    if (data == nullptr) {
+      break;
+    }
+    EXPECT_EQ(uintptr_t(data) % 16, 0u);
+    EXPECT_LE(uintptr_t(data) + (cls + 1) * 16, uintptr_t(memory) + sizeof(memory));
+    memset(data, 0xff, (cls + 1) * 16);
+    objects.push_back(data);
+  }
+  ASSERT_GT(objects.size(), 400u);
+
+  for (size_t i = 0; i < objects.size(); i++) {
+    EXPECT_EQ(vm::CohortPage::classOf(objects[i]), i % 13);
+    EXPECT_EQ(uintptr_t(vm::CohortPage::entryOf(objects[i])), alloc::slabBase + 8 * i);
+    EXPECT_EQ(vm::CohortPage::groupOf(objects[i]), uint8_t(i / 5 + 1));
+  }
+
+  // Remove two of three objects. The walks in both directions see only the others.
+  std::vector<void *> left;
+  for (size_t i = 0; i < objects.size(); i++) {
+    if (i % 3 == 0) {
+      left.push_back(objects[i]);
+    } else {
+      EXPECT_FALSE(page->remove(objects[i]));
+    }
+  }
+  void *data = page->first();
+  for (size_t i = 0; i < left.size(); i++) {
+    ASSERT_EQ(data, left[i]);
+    EXPECT_EQ(page->before(data), i == 0 ? nullptr : left[i - 1]);
+    data = page->after(data);
+  }
+  EXPECT_EQ(data, nullptr);
+
+  for (size_t i = 0; i < left.size(); i++) {
+    EXPECT_EQ(page->remove(left[i]), i + 1 == left.size());
+  }
+  EXPECT_EQ(page->liveBytes, 0u);
+}
+
+
+// The program uses objects in fixed sets of eight that have no relation to their allocation
+// order. With place=cohort, the VM learns the sets: after some passes, a fault on one object
+// brings the others of its set.
+TEST(VmPlace, CohortsFollowTheUse) {
+  constexpr int sets = 512;
+  constexpr int members = 8;
+  uint64_t majors[2];
+
+  for (bool place : {false, true}) {
+    std::string spec = "budget_kb=64,cohort=near:16,store=lz4,pause=1000000000,place=";
+    ASSERT_TRUE(vm::configure((spec + (place ? "cohort" : "sized")).c_str()));
+
+    std::vector<void *> objects;
+    for (int i = 0; i < sets * members; i++) {
+      objects.push_back(VmAllocator::halloc(64));
+      fill(objects[i], 64, i);
+    }
+
+    uint64_t before = 0;
+    for (int pass = 0; pass < 6; pass++) {
+      before = vm::snapshot().majorFaults;
+      for (int s = 0; s < sets; s++) {
+        for (int m = 0; m < members; m++) {
+          int index = m * sets + (s * 37) % sets;
+          ASSERT_TRUE(check(objects[index], 64, index)) << "object " << index;
+        }
+      }
+    }
+    majors[place] = vm::snapshot().majorFaults - before;
+
+    for (void *handle : objects) {
+      VmAllocator::hfree(handle);
+    }
+    EXPECT_EQ(vm::snapshot().storeBytes, 0u);
+    EXPECT_EQ(vm::snapshot().residentBytes, 0);
+  }
+
+  EXPECT_LT(majors[1], majors[0] / 4) << "sized " << majors[0] << ", cohort " << majors[1];
 }
