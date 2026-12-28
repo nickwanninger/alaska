@@ -74,6 +74,8 @@ namespace alaska::vm {
     uint64_t compactPercent = 50;
     // slack_pct: compaction runs when the object pages exceed the budget by this percent.
     uint64_t slackPercent = 25;
+    // clean=on | off: keep the record after a swap-in and track writes with NO_WRITE (Vm.hpp).
+    bool clean = false;
   };
 
   // Event counters. Only the thread that holds the lock writes them, except the minor fault
@@ -100,6 +102,8 @@ namespace alaska::vm {
     uint64_t objectsMoved;
     uint64_t bytesMoved;
     // Cycles (rdcycle on RISC-V, the TSC on x86) in each part of the VM.
+    uint64_t cleanOut;     // objects that left without a copy (clean=on)
+    uint64_t writeFaults;  // first writes to clean objects (clean=on)
     uint64_t evictCycles;
     uint64_t swapInCycles;
     uint64_t compactCycles;
@@ -180,6 +184,8 @@ namespace alaska::vm {
         config.compactPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "slack_pct") == 0) {
         config.slackPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "clean") == 0) {
+        config.clean = strcmp(value, "on") == 0;
       } else {
         alaska::printf("VM: unknown key '%s'\n", item);
         return false;
@@ -550,6 +556,30 @@ namespace alaska::vm {
   }
 
 
+  // With clean=on, the record of each clean object (resident, NO_WRITE set) and of each out
+  // object, by HID; 0 if none. The record keeps such a member live.
+  static uint32_t *recordOfHid = nullptr;
+
+
+  // Remove an object from the record that holds a copy of it (clean=on).
+  static void detach(uint64_t *hte) {
+    uint64_t hid = hidOf(hte);
+    uint32_t id = recordOfHid[hid];
+    if (id == 0) {
+      return;
+    }
+    recordOfHid[hid] = 0;
+    Record *record = recordTable[id];
+    if (Member *member = memberOf(record, hte)) {
+      member->live = 0;
+      record->live--;
+      if (record->live == 0) {
+        freeRecord(id);
+      }
+    }
+  }
+
+
   // Scratch buffers for the raw and compressed images, and the LZ4 state. Only the lock
   // holder uses them.
   static char rawImage[maxCohortBytes];
@@ -629,6 +659,27 @@ namespace alaska::vm {
   }
 
 
+  // An object that did not change since its swap-in leaves without a copy: its HTE points to
+  // the record that still holds its bytes (clean=on). `cold` is its current HTE value.
+  static void leaveClean(uint64_t *hte, uint64_t cold) {
+    uint32_t id = recordOfHid[hidOf(hte)];
+    if (!swap(hte, cold, outValue(id))) {
+      stats.staleMembers++;
+      return;
+    }
+    invalidate(hte);
+
+    void *data = addressOf(cold);
+    size_t size = Objects::usableSize(data);
+    releaseSlot(data);
+    __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+    stats.objectsOut++;
+    stats.cleanOut++;
+    stats.bytesOut += size;
+    evictedSinceCompaction += size;
+  }
+
+
   // The cohort of the current swap-out and the HTE values of its members. Only the lock holder
   // uses them.
   static Cohort cohort;
@@ -657,8 +708,16 @@ namespace alaska::vm {
         invalidate(hte);
         value = cold;
       }
+      if (config.clean && recordOfHid[hidOf(hte)] != 0) {
+        if (value & hteNoWrite) {
+          leaveClean(hte, value);
+          continue;
+        }
+        // Written since its swap-in: the old copy is stale.
+        detach(hte);
+      }
       cohort.members[kept] = hte;
-      values[kept] = value;
+      values[kept] = value & ~hteNoWrite;
       kept++;
     }
     cohort.count = kept;
@@ -685,6 +744,9 @@ namespace alaska::vm {
 
       record->members()[i].live = 1;
       record->live++;
+      if (config.clean) {
+        recordOfHid[hidOf(hte)] = id;
+      }
       stats.objectsOut++;
       stats.bytesOut += size;
       evictedSinceCompaction += size;
@@ -762,7 +824,8 @@ namespace alaska::vm {
 
 
   // Bring the record of `faulting` back. The faulting object becomes hot; the other members
-  // are prefetches and become cold or hot (config.prefetchCold).
+  // are prefetches and become cold or hot (config.prefetchCold). With clean=on, the record
+  // stays: its members become clean, and members that are resident already stay as they are.
   static void swapIn(uint64_t *faulting, uint32_t id) {
     uint64_t start = now();
     Record *record = recordTable[id];
@@ -780,8 +843,11 @@ namespace alaska::vm {
       if (!member.live) {
         continue;
       }
-
       uint64_t *hte = hteOf(member.hid);
+      if (config.clean && load(hte) != outValue(id)) {
+        continue;
+      }
+
       auto *mapping = reinterpret_cast<MappingSlot *>(hte);
       void *data = local.objects.tryAllocate(member.sizeClass, mapping);
       if (data == nullptr) {
@@ -793,6 +859,9 @@ namespace alaska::vm {
       memcpy(data, bytes, size);
 
       uint64_t value = reinterpret_cast<uintptr_t>(data);
+      if (config.clean) {
+        value |= hteNoWrite;
+      }
       if (hte != faulting) {
         stats.prefetched++;
         if (config.prefetchCold) {
@@ -807,7 +876,9 @@ namespace alaska::vm {
       stats.bytesIn += size;
     }
 
-    freeRecord(id);
+    if (!config.clean) {
+      freeRecord(id);
+    }
     stats.swapInCycles += now() - start;
   }
 
@@ -1033,6 +1104,16 @@ namespace alaska::vm {
       guardBase = reinterpret_cast<uintptr_t>(guard);
       recordTable = static_cast<Record **>(table);
     }
+    if (config.clean && recordOfHid == nullptr) {
+      // One entry per HID of the slab range.
+      size_t bytes = (alloc::slabLimit - alloc::slabBase) / sizeof(MappingSlot) * sizeof(uint32_t);
+      void *side = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      if (side == MAP_FAILED) {
+        fatal("cannot reserve the record side table");
+      }
+      recordOfHid = static_cast<uint32_t *>(side);
+    }
     active = true;
     return true;
   }
@@ -1069,6 +1150,11 @@ namespace alaska::vm {
     if (stateOf(value) != State::Out) {
       size_t size = Objects::usableSize(addressOf(value));
       __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+      if (config.clean && recordOfHid[hidOf(hte)] != 0) {
+        lock();
+        detach(hte);
+        unlock();
+      }
       return false;
     }
 
@@ -1092,6 +1178,9 @@ namespace alaska::vm {
     record->live--;
     if (record->live == 0) {
       freeRecord(id);
+    }
+    if (config.clean) {
+      recordOfHid[hidOf(hte)] = 0;
     }
     stats.outFrees++;
 
@@ -1157,6 +1246,16 @@ namespace alaska::vm {
 
       switch (stateOf(value)) {
         case State::Hot:
+          // The first write to a clean object (clean=on). The record keeps the old copy until
+          // an eviction or a free detaches the object.
+          if (value & hteNoWrite) {
+            if (!swap(hte, value, value & ~hteNoWrite)) {
+              continue;
+            }
+            invalidate(hte);
+            __atomic_fetch_add(&stats.writeFaults, 1, __ATOMIC_RELAXED);
+            return true;
+          }
           // Another thread fixed the entry first. The HTLB may still hold the invalid entry.
           invalidate(hte);
           return true;
@@ -1198,11 +1297,19 @@ namespace alaska::vm {
 
 
   Snapshot snapshot() {
-    return {stats.minorFaults, stats.prefetchUsed,
-            stats.majorFaults, stats.objectsOut,
-            stats.objectsIn,   stats.prefetched,
-            stats.outFrees,    __atomic_load_n(&residentBytes, __ATOMIC_RELAXED),
-            storeBytes};
+    Snapshot out{};
+    out.minorFaults = stats.minorFaults;
+    out.prefetchUsed = stats.prefetchUsed;
+    out.majorFaults = stats.majorFaults;
+    out.objectsOut = stats.objectsOut;
+    out.objectsIn = stats.objectsIn;
+    out.prefetched = stats.prefetched;
+    out.outFrees = stats.outFrees;
+    out.cleanOut = stats.cleanOut;
+    out.writeFaults = stats.writeFaults;
+    out.residentBytes = __atomic_load_n(&residentBytes, __ATOMIC_RELAXED);
+    out.storeBytes = storeBytes;
+    return out;
   }
 
 
@@ -1231,6 +1338,8 @@ namespace alaska::vm {
     VM_PRINT("PAGES_RELEASED", pagesReleased);
     VM_PRINT("OBJECTS_MOVED", objectsMoved);
     VM_PRINT("BYTES_MOVED", bytesMoved);
+    VM_PRINT("CLEAN_OUT", cleanOut);
+    VM_PRINT("WRITE_FAULTS", writeFaults);
     VM_PRINT("EVICT_CYCLES", evictCycles);
     VM_PRINT("SWAP_IN_CYCLES", swapInCycles);
     VM_PRINT("COMPACT_CYCLES", compactCycles);
@@ -1249,6 +1358,7 @@ namespace alaska::vm {
     alaska::printf("%s_PAGE_BYTES=%lu\n", prefix,
                    (unsigned long)(alloc::pagesInUse() * alloc::pageBytes));
     alaska::printf("%s_COMPACT=%s\n", prefix, config.compact ? "on" : "off");
+    alaska::printf("%s_CLEAN=%s\n", prefix, config.clean ? "on" : "off");
     alaska::printf("%s_RECORDS_LIVE=%lu\n", prefix, (unsigned long)recordsLive);
   }
 

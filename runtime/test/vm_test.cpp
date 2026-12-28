@@ -330,4 +330,64 @@ INSTANTIATE_TEST_SUITE_P(Configs, VmModel,
                          ::testing::Values("cohort=object,store=copy", "cohort=page,store=lz4",
                                            "cohort=reach:16,store=lz4",
                                            "cohort=reach:64,store=lz4,compact=off",
-                                           "cohort=page,store=copy,prefetch=hot,compact_pct=90"));
+                                           "cohort=page,store=copy,prefetch=hot,compact_pct=90",
+                                           "cohort=reach:16,store=lz4,clean=on"));
+
+
+// Accesses as the Yukon hardware does them: a read faults only on INVALID, a write also on
+// NO_WRITE.
+static const uint8_t *hardwareRead(void *handle) {
+  auto *mapping = Mapping::from_handle(handle);
+  while (mapping->get_raw_value() & vm::hteInvalid) {
+    EXPECT_TRUE(vm::handleFault(mapping->handle_id()));
+  }
+  return (const uint8_t *)mapping->get_pointer() + Mapping::offset_from_handle(handle);
+}
+
+
+static uint8_t *hardwareWrite(void *handle) {
+  auto *mapping = Mapping::from_handle(handle);
+  while (mapping->get_raw_value() & (vm::hteInvalid | vm::hteNoWrite)) {
+    EXPECT_TRUE(vm::handleFault(mapping->handle_id()));
+  }
+  return (uint8_t *)mapping->get_pointer() + Mapping::offset_from_handle(handle);
+}
+
+
+// With clean=on, an object that the program only reads after its swap-in leaves again without a
+// copy, and an object that it writes leaves with its new bytes.
+TEST(VmClean, ReadOnlyObjectsLeaveWithoutCopy) {
+  ASSERT_TRUE(vm::configure("budget_kb=64,cohort=reach:16,store=lz4,clean=on"));
+
+  constexpr int count = 8192;
+  std::vector<void *> objects;
+  for (int i = 0; i < count; i++) {
+    void *handle = VmAllocator::halloc(64);
+    memset(hardwareWrite(handle), i & 0xff, 64);
+    objects.push_back(handle);
+  }
+
+  // Three passes. In the second, every eighth object gets new bytes.
+  for (int pass = 0; pass < 3; pass++) {
+    for (int i = 0; i < count; i++) {
+      uint8_t expected = uint8_t((i & 0xff) + (pass > 1 && i % 8 == 0 ? 1 : 0));
+      const uint8_t *bytes = hardwareRead(objects[i]);
+      for (int b = 0; b < 64; b++) {
+        ASSERT_EQ(bytes[b], expected) << "pass " << pass << " object " << i << " byte " << b;
+      }
+      if (pass == 1 && i % 8 == 0) {
+        memset(hardwareWrite(objects[i]), uint8_t((i & 0xff) + 1), 64);
+      }
+    }
+  }
+
+  auto counters = vm::snapshot();
+  EXPECT_GT(counters.cleanOut, uint64_t(count));
+  EXPECT_GE(counters.writeFaults, uint64_t(count / 8));
+
+  for (void *handle : objects) {
+    VmAllocator::hfree(handle);
+  }
+  EXPECT_EQ(vm::snapshot().storeBytes, 0u);
+  ASSERT_TRUE(vm::configure("budget_kb=0"));
+}

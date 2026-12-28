@@ -22,9 +22,15 @@
 //   out   INVALID | OUT | guard(record)    major fault: the handler swaps the cohort in
 //
 // The Yukon HTLB reads HTE bits 63:61 and the kernel ignores bits 63:59, so OUT and PREFETCHED
-// are software bits. A cold object keeps its address, so the kernel can still read it in a
-// system call. An out object has an address in a PROT_NONE guard range, so a system call gets
-// EFAULT and never reads stale bytes.
+// are software bits.
+//
+// With clean=on, a swap-in keeps the record, and the objects that it brings back are clean:
+// NO_WRITE (bit 61) is set, so the first write faults and the handler clears it. An eviction of
+// an object that is still clean needs no copy: the HTE points to the old record again. The
+// kernel writes user memory through its own translation, so it must clear NO_WRITE itself (Linux
+// svalbard/feat-handle-uaccess); without that, clean=on can lose a write by a system call. A cold
+// object keeps its address, so the kernel can still read it in a system call. An out object has an
+// address in a PROT_NONE guard range, so a system call gets EFAULT and never reads stale bytes.
 //
 // Access tracking is CLOCK. A hand moves over the handle IDs. A hot handle that the hand
 // passes becomes cold. If the program uses it before the hand comes back, a minor fault makes
@@ -46,6 +52,7 @@ namespace alaska::vm {
 
   // HTE bits.
   inline constexpr uint64_t hteInvalid = 1UL << 63;     // HTLB: each access faults
+  inline constexpr uint64_t hteNoWrite = 1UL << 61;     // HTLB: each write faults (clean=on)
   inline constexpr uint64_t hteOut = 1UL << 60;         // the bytes are in the store
   inline constexpr uint64_t htePrefetched = 1UL << 59;  // cold because a swap-in brought it
   inline constexpr uint64_t hteStateBits = hteInvalid | hteOut | htePrefetched;
@@ -120,6 +127,8 @@ namespace alaska::vm {
     uint64_t objectsIn;
     uint64_t prefetched;
     uint64_t outFrees;
+    uint64_t cleanOut;
+    uint64_t writeFaults;
     int64_t residentBytes;
     uint64_t storeBytes;
   };
