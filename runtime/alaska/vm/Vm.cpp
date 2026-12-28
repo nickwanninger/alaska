@@ -24,6 +24,8 @@
 #include <alaska/vm/Vm.hpp>
 
 #include <alaska/alloc/Region.hpp>
+// The fast-reset compression entry is in the static part of the LZ4 API.
+#define LZ4_STATIC_LINKING_ONLY
 #include <alaska/compression/lz4.h>
 #include <alaska/util/Logger.hpp>
 #include <rt/Allocator.hpp>
@@ -600,8 +602,15 @@ namespace alaska::vm {
     const char *payload = rawImage;
     uint32_t stored = raw;
     if (config.store == StoreKind::Lz4) {
-      int packed =
-          LZ4_compress_fast_extState(&lz4State, rawImage, packedImage, raw, sizeof(packedImage), 1);
+      // The fast reset does not clear the 16 KB hash table on each call; records are a few
+      // hundred bytes, so a full clear would cost more than the compression.
+      static bool lz4Ready = false;
+      if (!lz4Ready) {
+        LZ4_initStream(&lz4State, sizeof(lz4State));
+        lz4Ready = true;
+      }
+      int packed = LZ4_compress_fast_extState_fastReset(&lz4State, rawImage, packedImage, raw,
+                                                        sizeof(packedImage), 1);
       if (packed <= 0) {
         fatal("LZ4 compression failed");
       }
