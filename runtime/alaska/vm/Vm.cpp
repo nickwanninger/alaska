@@ -81,6 +81,9 @@ namespace alaska::vm {
     uint64_t compactEveryPercent = 50;
     // clean=on | off: keep the record after a swap-in and track writes with NO_WRITE (Vm.hpp).
     bool clean = false;
+    // fault_delay: cycles that each major fault waits before its swap-in, as a model of a store
+    // in far memory (the transfer time of a remote fetch). 0: the store is local.
+    uint64_t faultDelay = 0;
   };
 
   // Event counters. Only the thread that holds the lock writes them, except the minor fault
@@ -193,6 +196,8 @@ namespace alaska::vm {
         config.compactEveryPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "slack_pct") == 0) {
         config.slackPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "fault_delay") == 0) {
+        config.faultDelay = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "clean") == 0) {
         config.clean = strcmp(value, "on") == 0;
       } else {
@@ -1341,6 +1346,11 @@ namespace alaska::vm {
           if (stateOf(value) == State::Out) {
             uint32_t id = recordIdOf(value);
             stats.majorFaults++;
+            if (config.faultDelay) {
+              uint64_t until = now() + config.faultDelay;
+              while (now() < until) {
+              }
+            }
             makeSpace(recordTable[id]->rawBytes);
             swapIn(hte, id);
             maybeCompact();
@@ -1426,6 +1436,7 @@ namespace alaska::vm {
                    (unsigned long)(alloc::pagesInUse() * alloc::pageBytes));
     alaska::printf("%s_COMPACT=%s\n", prefix, config.compact ? "on" : "off");
     alaska::printf("%s_CLEAN=%s\n", prefix, config.clean ? "on" : "off");
+    alaska::printf("%s_FAULT_DELAY=%lu\n", prefix, (unsigned long)config.faultDelay);
     alaska::printf("%s_RECORDS_LIVE=%lu\n", prefix, (unsigned long)recordsLive);
   }
 
