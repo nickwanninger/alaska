@@ -17,6 +17,13 @@
 // glibc allocated any pointer that this library did not, so foreign pointers go to __libc_free.
 using YukonAllocator =
     alaska::alloc::Allocator<alaska::RuntimeCache,
-                             alaska::alloc::LargeHeap<alaska::alloc::LibcForeign>>;
+                             alaska::alloc::LargeHeap<alaska::alloc::LibcForeign>,
+                             alaska::RuntimeHandleMode>;
+
+// With ALASKA_VM, the library has the Svalbard VM (vm.h).
+#if ALASKA_VM && defined(__riscv) && !defined(ALASKA_YUKON_NO_HARDWARE)
+#define YUKON_VM 1
+#include "./vm.h"
+#endif
 
 #include "./shared.h"

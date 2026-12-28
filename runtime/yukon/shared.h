@@ -11,7 +11,8 @@
 
 // The parts of yukon and yukon_stub that do not depend on the allocation mode: the libc entry
 // points, the region-of-interest markers, and the fault handler. Include this file once, after
-// defining `YukonAllocator`.
+// defining `YukonAllocator`. With YUKON_VM defined, include vm.h first: the region of interest
+// then marks and prints the VM counters.
 
 #pragma once
 
@@ -68,6 +69,9 @@ static uint64_t roi_start_cycles = 0;
 // Benchmarks find this with dlsym and call it at the start and end of their measured region.
 extern "C" PUBLIC void yukon_change_roi(int roi_enabled) {
   if (roi_enabled) {
+#ifdef YUKON_VM
+    yukon_vm::start();
+#endif
     roi_start_insts = read_instret();
     roi_start_cycles = read_cycles();
     alaska::printf("YUKON_START_CRITICAL=%zu\n", roi_start_cycles);
@@ -80,6 +84,9 @@ extern "C" PUBLIC void yukon_change_roi(int roi_enabled) {
   }
   uint64_t end_insts = read_instret();
   uint64_t end_cycles = read_cycles();
+#ifdef YUKON_VM
+  yukon_vm::stop();
+#endif
   alaska::printf("YUKON_END_CRITICAL=%zu\n", end_cycles);
   alaska::printf("YUKON_ROI_CYCLES=%zu\n", end_cycles - roi_start_cycles);
   alaska::printf("YUKON_ROI_INSTRET=%zu\n", end_insts - roi_start_insts);
