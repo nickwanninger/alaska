@@ -73,6 +73,9 @@ namespace alaska::alloc {
   // it may be live.
   void releasePage(void *page);
 
+  // The number of object pages in use: reserved and not released.
+  uintptr_t pagesInUse();
+
   // The start of the page range, or 0 before the first page reservation. Only reservePage
   // writes it, once.
   inline uintptr_t pageRangeBase = 0;

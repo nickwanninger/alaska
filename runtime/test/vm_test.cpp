@@ -198,3 +198,46 @@ TEST(VmReach, FaultOnListHeadBringsTheList) {
   }
   ASSERT_TRUE(vm::configure("budget_kb=0"));
 }
+
+
+// With compaction, the object pages follow the budget. Without it, the pages of a size class
+// that the program stops using keep their memory: eviction frees their slots, but only objects
+// of the same class can use them.
+TEST(VmCompact, PagesFollowTheBudget) {
+  // Off first: the pages that it leaves (all objects freed) are part of what "on" must
+  // release.
+  for (bool compact : {false, true}) {
+    std::string spec =
+        std::string("budget_kb=256,cohort=reach:16,store=lz4,compact=") + (compact ? "on" : "off");
+    ASSERT_TRUE(vm::configure(spec.c_str()));
+
+    // 2 MB of 64-byte objects, then 4 MB of 256-byte objects, then a pass over all of them.
+    std::vector<std::pair<void *, size_t>> objects;
+    for (int i = 0; i < 32768; i++) {
+      objects.push_back({VmAllocator::halloc(64), 64});
+    }
+    for (int i = 0; i < 16384; i++) {
+      objects.push_back({VmAllocator::halloc(256), 256});
+    }
+    for (size_t i = 0; i < objects.size(); i++) {
+      fill(objects[i].first, objects[i].second, i);
+    }
+    for (size_t i = 0; i < objects.size(); i++) {
+      ASSERT_TRUE(check(objects[i].first, objects[i].second, i)) << "object " << i;
+    }
+
+    // The budget, the slack, and the active page of each class.
+    uintptr_t bound = 256 * 1024 * 5 / 4 + 2 * alloc::pageBytes;
+    uintptr_t pageBytes = alloc::pagesInUse() * alloc::pageBytes;
+    if (compact) {
+      EXPECT_LE(pageBytes, bound);
+    } else {
+      EXPECT_GT(pageBytes, bound);
+    }
+
+    for (auto &object : objects) {
+      VmAllocator::hfree(object.first);
+    }
+    ASSERT_TRUE(vm::configure("budget_kb=0"));
+  }
+}

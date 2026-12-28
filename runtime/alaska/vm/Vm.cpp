@@ -67,6 +67,13 @@ namespace alaska::vm {
     // prefetch=cold | hot: the state of the objects that a swap-in brings with the faulting
     // one. Cold costs a minor fault on first use and shows which prefetches the program uses.
     bool prefetchCold = true;
+    // compact=on | off: move the objects of sparse pages to other pages and release the empty
+    // pages, so that the object pages follow the budget.
+    bool compact = true;
+    // compact_pct: a page with live slots below this percent of its bytes is sparse.
+    uint64_t compactPercent = 50;
+    // slack_pct: compaction runs when the object pages exceed the budget by this percent.
+    uint64_t slackPercent = 25;
   };
 
   // Event counters. Only the thread that holds the lock writes them, except the minor fault
@@ -88,6 +95,10 @@ namespace alaska::vm {
     uint64_t prefetched;  // objects that a swap-in brought besides the faulting one
     uint64_t outFrees;    // frees of out objects, without a swap-in
     uint64_t explicitSwapIns;
+    uint64_t compactions;
+    uint64_t pagesReleased;
+    uint64_t objectsMoved;
+    uint64_t bytesMoved;
   };
 
   static Config config;
@@ -99,6 +110,10 @@ namespace alaska::vm {
   static uint64_t storeBytes = 0;
   static uint64_t storePeak = 0;
   static uint64_t recordsLive = 0;
+
+  // Bytes evicted since the last compaction. A compaction runs at most once per budget / 8
+  // evicted bytes.
+  static uint64_t evictedSinceCompaction = 0;
 
 
   static bool parseConfig(const char *spec) {
@@ -142,6 +157,12 @@ namespace alaska::vm {
         }
       } else if (strcmp(item, "prefetch") == 0) {
         config.prefetchCold = strcmp(value, "cold") == 0;
+      } else if (strcmp(item, "compact") == 0) {
+        config.compact = strcmp(value, "on") == 0;
+      } else if (strcmp(item, "compact_pct") == 0) {
+        config.compactPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "slack_pct") == 0) {
+        config.slackPercent = strtoull(value, nullptr, 0);
       } else {
         alaska::printf("VM: unknown key '%s'\n", item);
         return false;
@@ -641,6 +662,7 @@ namespace alaska::vm {
       record->live++;
       stats.objectsOut++;
       stats.bytesOut += size;
+      evictedSinceCompaction += size;
     }
 
     stats.recordsOut++;
@@ -763,6 +785,199 @@ namespace alaska::vm {
 
 
   //=========================
+  // Compaction
+  //=========================
+
+  // Eviction frees slots, but a page returns memory to the system only when it is empty.
+  // Compaction moves the live objects of sparse pages to other pages and releases the sparse
+  // pages. On Yukon the program never holds an object address, so a move needs only the HTE
+  // update and an HTLB invalidation. Each object is cold while it moves: an access during the
+  // copy faults, its CAS wins, and the move starts again.
+  //
+  // Compaction works on the pages of the calling thread's cache. It needs the SizedPage layout
+  // to find the live objects of a page.
+
+#if !defined(ALASKA_PAGE_LAYOUT_PACKED)
+  // The HTE of the live object in a SizedPage slot, or null if the slot is free.
+  static uint64_t *liveSlot(uintptr_t slot) {
+    auto owner = reinterpret_cast<uintptr_t>(reinterpret_cast<alloc::Slot *>(slot)->owner);
+    if (!alloc::isReservedSlab(owner) || owner % sizeof(MappingSlot) != 0) {
+      return nullptr;
+    }
+    auto *hte = reinterpret_cast<uint64_t *>(owner);
+    uint64_t value = load(hte);
+    uintptr_t object = slot + sizeof(alloc::Slot);
+    if (!isLive(hte, value) || stateOf(value) == State::Out ||
+        reinterpret_cast<uintptr_t>(addressOf(value)) != object) {
+      return nullptr;
+    }
+    return hte;
+  }
+
+
+  // Move the object at `data` to a slot in another page of the cache.
+  static void moveObject(uint64_t *hte, void *data, size_t sizeClass) {
+    auto &objects = cache().objects;
+    auto *mapping = reinterpret_cast<MappingSlot *>(hte);
+    size_t size = Objects::classSize(sizeClass);
+
+    while (true) {
+      uint64_t value = load(hte);
+      if (!isLive(hte, value) || addressOf(value) != data) {
+        // The program freed the object.
+        return;
+      }
+
+      uint64_t cold = value | hteInvalid;
+      if (stateOf(value) == State::Hot) {
+        if (!swap(hte, value, cold)) {
+          continue;
+        }
+        invalidate(hte);
+      }
+
+      void *target = objects.tryAllocate(sizeClass, mapping);
+      if (target == nullptr) {
+        target = objects.refill(sizeClass, mapping);
+      }
+      if (target == nullptr) {
+        fatal("no memory for a move");
+      }
+      memcpy(target, data, size);
+
+      // The object keeps its state: a hot object becomes hot again.
+      uint64_t moved = (value & ~HTE_MASK_POINTER) | reinterpret_cast<uintptr_t>(target);
+      if (swap(hte, cold, moved)) {
+        invalidate(hte);
+        stats.objectsMoved++;
+        stats.bytesMoved += size;
+        return;
+      }
+      releaseSlot(target);
+    }
+  }
+
+
+  // Move every live object off `page`. The page is not in its owner list any more, so no
+  // allocation can choose it.
+  static void evacuate(alloc::SizedPage *page) {
+    uintptr_t stride = alloc::SizedPage::stride(page->sizeClass);
+    for (uintptr_t slot = uintptr_t(page) + alloc::SizedPage::firstSlot; slot < page->cursor;
+         slot += stride) {
+      if (uint64_t *hte = liveSlot(slot)) {
+        moveObject(hte, reinterpret_cast<void *>(slot + sizeof(alloc::Slot)), page->sizeClass);
+      }
+    }
+  }
+
+
+  // The live bytes of a page, in slots.
+  static uintptr_t liveBytes(alloc::SizedPage *page) {
+    uintptr_t stride = alloc::SizedPage::stride(page->sizeClass);
+    uintptr_t live = 0;
+    for (uintptr_t slot = uintptr_t(page) + alloc::SizedPage::firstSlot; slot < page->cursor;
+         slot += stride) {
+      if (liveSlot(slot)) {
+        live += stride;
+      }
+    }
+    return live;
+  }
+
+
+  // A page that compaction can release.
+  struct Candidate {
+    alloc::SizedPage *page;
+    uint32_t live;
+    uint32_t sizeClass;
+  };
+
+  static constexpr uint32_t maxCandidates = 1 << 16;
+  static Candidate candidates[maxCandidates];
+
+
+  static int byLiveBytes(const void *a, const void *b) {
+    uint32_t x = static_cast<const Candidate *>(a)->live;
+    uint32_t y = static_cast<const Candidate *>(b)->live;
+    return (x > y) - (x < y);
+  }
+
+
+  static void unlinkPage(alloc::SizedPage *page, uint32_t cls) {
+    auto &objects = cache().objects;
+    alloc::SizedPage **link = &objects.owned[cls];
+    while (*link && *link != page) {
+      link = &(*link)->nextOwned;
+    }
+    if (*link) {
+      *link = page->nextOwned;
+    }
+  }
+
+
+  // Release the sparsest pages of the calling thread's cache until the object pages fit the
+  // budget plus the slack. A page is a candidate if its live bytes are below compact_pct
+  // percent of the page. The free slots of the pages that stay must hold the live objects of
+  // the released pages, per size class.
+  static void compact() {
+    auto &objects = cache().objects;
+    uint64_t target = config.budgetBytes * (100 + config.slackPercent) / 100;
+    uint64_t pageMemory = alloc::pagesInUse() * alloc::pageBytes;
+    if (pageMemory <= target) {
+      return;
+    }
+    stats.compactions++;
+
+    // The free slot bytes of each class, in the pages that stay.
+    static uint64_t spare[Objects::classes];
+    uint32_t count = 0;
+    for (uint32_t cls = 0; cls < Objects::classes; cls++) {
+      spare[cls] = 0;
+      for (auto *page = objects.owned[cls]; page; page = page->nextOwned) {
+        uintptr_t live = liveBytes(page);
+        uintptr_t capacity = alloc::pageBytes - alloc::SizedPage::firstSlot;
+        spare[cls] += capacity - live;
+        if (page != objects.active[cls] && count < maxCandidates &&
+            live * 100 < alloc::pageBytes * config.compactPercent) {
+          candidates[count++] = {page, uint32_t(live), cls};
+        }
+      }
+    }
+    qsort(candidates, count, sizeof(Candidate), byLiveBytes);
+
+    for (uint32_t i = 0; i < count && pageMemory > target; i++) {
+      Candidate &victim = candidates[i];
+      uintptr_t capacity = alloc::pageBytes - alloc::SizedPage::firstSlot;
+      // Releasing the page removes its free slots, and its objects need free slots elsewhere.
+      uint64_t needed = (capacity - victim.live) + victim.live;
+      if (spare[victim.sizeClass] < needed) {
+        continue;
+      }
+      spare[victim.sizeClass] -= needed;
+
+      unlinkPage(victim.page, victim.sizeClass);
+      evacuate(victim.page);
+      alloc::releasePage(victim.page);
+      stats.pagesReleased++;
+      pageMemory -= alloc::pageBytes;
+    }
+  }
+
+
+  static void maybeCompact() {
+    if (!config.compact || evictedSinceCompaction < config.budgetBytes / 8) {
+      return;
+    }
+    evictedSinceCompaction = 0;
+    compact();
+  }
+#else
+  static void maybeCompact() {}
+#endif
+
+
+
+  //=========================
   // Entry points
   //=========================
 
@@ -812,6 +1027,7 @@ namespace alaska::vm {
     lock();
     // The new object is not live yet, so the eviction cannot choose it.
     makeSpace(0);
+    maybeCompact();
     unlock();
   }
 
@@ -933,6 +1149,7 @@ namespace alaska::vm {
             stats.majorFaults++;
             makeSpace(recordTable[id]->rawBytes);
             swapIn(hte, id);
+            maybeCompact();
           }
           unlock();
           return true;
@@ -979,6 +1196,10 @@ namespace alaska::vm {
     VM_PRINT("PREFETCHED", prefetched);
     VM_PRINT("OUT_FREES", outFrees);
     VM_PRINT("EXPLICIT_SWAP_INS", explicitSwapIns);
+    VM_PRINT("COMPACTIONS", compactions);
+    VM_PRINT("PAGES_RELEASED", pagesReleased);
+    VM_PRINT("OBJECTS_MOVED", objectsMoved);
+    VM_PRINT("BYTES_MOVED", bytesMoved);
 #undef VM_PRINT
 
     static const char *const cohorts[] = {"object", "page", "reach"};
@@ -991,6 +1212,9 @@ namespace alaska::vm {
                    (long)__atomic_load_n(&residentBytes, __ATOMIC_RELAXED));
     alaska::printf("%s_STORE_BYTES=%lu\n", prefix, (unsigned long)storeBytes);
     alaska::printf("%s_STORE_PEAK=%lu\n", prefix, (unsigned long)storePeak);
+    alaska::printf("%s_PAGE_BYTES=%lu\n", prefix,
+                   (unsigned long)(alloc::pagesInUse() * alloc::pageBytes));
+    alaska::printf("%s_COMPACT=%s\n", prefix, config.compact ? "on" : "off");
     alaska::printf("%s_RECORDS_LIVE=%lu\n", prefix, (unsigned long)recordsLive);
   }
 

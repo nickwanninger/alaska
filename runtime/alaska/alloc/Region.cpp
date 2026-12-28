@@ -202,6 +202,9 @@ namespace alaska::alloc {
   // Released pages, linked through their first word.
   static void *freePages = nullptr;
 
+  // Pages that reservePage returned and releasePage did not take back.
+  static uintptr_t pagesUsed = 0;
+
 
   void *reservePage() {
     pthread_mutex_lock(&pageLock);
@@ -222,6 +225,9 @@ namespace alaska::alloc {
       pageNext += pageBytes;
     }
 
+    if (page) {
+      __atomic_add_fetch(&pagesUsed, 1, __ATOMIC_RELAXED);
+    }
     pthread_mutex_unlock(&pageLock);
     return page;
   }
@@ -233,8 +239,12 @@ namespace alaska::alloc {
     pthread_mutex_lock(&pageLock);
     *static_cast<void **>(page) = freePages;
     freePages = page;
+    __atomic_sub_fetch(&pagesUsed, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&pageLock);
   }
+
+
+  uintptr_t pagesInUse() { return __atomic_load_n(&pagesUsed, __ATOMIC_RELAXED); }
 
 
   //=========================

@@ -322,7 +322,8 @@ if (ALASKA_ENABLE_TESTING)
   gtest_discover_tests(alaska_alloc_test)
 
   add_executable(alaska_vm_test ${VM_TEST_SOURCES})
-  target_link_libraries(alaska_vm_test GTest::gtest_main alaska_core dl pthread)
+  # Static core: the test and the VM must share one thread cache, which is hidden TLS.
+  target_link_libraries(alaska_vm_test GTest::gtest_main alaska_core_impl dl pthread)
   target_link_options(alaska_vm_test PRIVATE -Wl,--disable-new-dtags)
   gtest_discover_tests(alaska_vm_test)
 
