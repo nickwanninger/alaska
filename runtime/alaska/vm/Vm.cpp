@@ -31,11 +31,13 @@
 #include <alaska/util/Logger.hpp>
 #include <rt/Allocator.hpp>
 
+#include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 extern "C" void *__libc_malloc(size_t size);
 extern "C" void __libc_free(void *pointer);
@@ -110,6 +112,10 @@ namespace alaska::vm {
     // arena=on | off: records up to 4 KB come from a size-class arena without block headers, or
     // all records from glibc.
     bool arena = true;
+    // dump=PATH: append the uncompressed bytes of each record to a file, for offline studies of
+    // the store. For each record: the number of members and the raw bytes (32 bits each), then the
+    // HID (32 bits) and the size class (32 bits) of each member, then the object bytes.
+    int dump = -1;
     // fault_delay: cycles that each major fault waits before its swap-in, as a model of a store
     // in far memory (the transfer time of a remote fetch). 0: the store is local.
     uint64_t faultDelay = 0;
@@ -262,6 +268,12 @@ namespace alaska::vm {
         config.slackPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "arena") == 0) {
         config.arena = strcmp(value, "on") == 0;
+      } else if (strcmp(item, "dump") == 0) {
+        config.dump = open(value, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (config.dump < 0) {
+          alaska::printf("VM: cannot open the dump file '%s'\n", value);
+          return false;
+        }
       } else if (strcmp(item, "fault_delay") == 0) {
         config.faultDelay = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "clean") == 0) {
@@ -965,6 +977,23 @@ namespace alaska::vm {
   static LZ4_stream_t lz4State;
 
 
+  // Append the raw image of a cohort to the dump file (dump=PATH).
+  static void dumpCohort(Cohort &cohort, uint64_t *values, uint32_t raw) {
+    static uint32_t header[2 + 2 * maxMembers];
+    header[0] = cohort.count;
+    header[1] = raw;
+    for (uint32_t i = 0; i < cohort.count; i++) {
+      header[2 + 2 * i] = uint32_t(hidOf(cohort.members[i]));
+      header[3 + 2 * i] = uint32_t(classAt(addressOf(values[i])));
+    }
+    size_t bytes = (2 + 2 * cohort.count) * sizeof(uint32_t);
+    if (write(config.dump, header, bytes) != ssize_t(bytes) ||
+        write(config.dump, rawImage, raw) != ssize_t(raw)) {
+      fatal("cannot write the dump file");
+    }
+  }
+
+
   // Write the cohort's bytes into a new record.
   static Record *writeRecord(Cohort &cohort, uint64_t *values) {
     uint32_t raw = 0;
@@ -973,6 +1002,10 @@ namespace alaska::vm {
       size_t size = sizeAt(data);
       memcpy(rawImage + raw, data, size);
       raw += size;
+    }
+
+    if (config.dump >= 0) {
+      dumpCohort(cohort, values, raw);
     }
 
     const char *payload = rawImage;
