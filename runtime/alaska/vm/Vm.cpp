@@ -800,7 +800,7 @@ namespace alaska::vm {
   //=========================
 
   // The bytes of one cohort. Redis objects average about 50 bytes, so the record is small: an
-  // 8-byte header, then the HID of each member (4 bytes, with goneBit set when the member is no
+  // 4-byte header, then the HID of each member (4 bytes, with goneBit set when the member is no
   // longer in the record: freed while out, stale, or detached), then the size class of each member
   // (1 byte), then the payload: the object bytes in member order, copied or packed. The word codec
   // names members by their index, so a member that is gone keeps its HID.
@@ -809,12 +809,21 @@ namespace alaska::vm {
   enum class Encoding { Copy, Lz4, Words };
 
   struct Record {
-    uint16_t count;
-    uint16_t live;
-    uint32_t storedBytes : 30;
+    uint32_t count : 10;
     uint32_t encodingBits : 2;
+    uint32_t storedBytes : 20;
 
     Encoding encoding() const { return Encoding(encodingBits); }
+
+    // True if every member is gone.
+    bool isEmpty() {
+      for (uint32_t i = 0; i < count; i++) {
+        if (!(hids()[i] & goneBit)) {
+          return false;
+        }
+      }
+      return true;
+    }
 
     uint32_t *hids() { return reinterpret_cast<uint32_t *>(this + 1); }
     uint8_t *classes() { return reinterpret_cast<uint8_t *>(hids() + count); }
@@ -835,16 +844,17 @@ namespace alaska::vm {
     }
   };
 
-  static_assert(sizeof(Record) == 8);
-  static_assert(maxMembers <= UINT16_MAX && Objects::classes <= 256);
+  static_assert(sizeof(Record) == 4);
+  static_assert(maxMembers < 1 << 10 && maxCohortBytes < 1 << 20 && Objects::classes <= 256);
 
 
-  // The memory of the store. Records up to 4 KB come from an arena with size classes in 16-byte
+  // The memory of the store. Records up to 4 KB come from an arena with size classes in 8-byte
   // steps and no header per block: a record knows its own size, so a free needs no lookup.
   // Larger records come from glibc. With arena=off, every record comes from glibc.
   static constexpr size_t arenaMaxBytes = 4096;
   static constexpr size_t arenaChunkBytes = 1 << 20;
-  static void *arenaFree[arenaMaxBytes / 16];
+  static constexpr size_t arenaStep = 8;
+  static void *arenaFree[arenaMaxBytes / arenaStep];
   static char *arenaCursor = nullptr;
   static char *arenaEnd = nullptr;
 
@@ -856,7 +866,7 @@ namespace alaska::vm {
   // header, 16-byte alignment, 32 bytes at least).
   static size_t footprint(size_t bytes) {
     if (inArena(bytes)) {
-      return (bytes + 15) & ~size_t(15);
+      return (bytes + arenaStep - 1) & ~(arenaStep - 1);
     }
     size_t chunk = (bytes + 8 + 15) & ~size_t(15);
     return chunk < 32 ? 32 : chunk;
@@ -867,12 +877,12 @@ namespace alaska::vm {
     if (!inArena(bytes)) {
       return __libc_malloc(bytes);
     }
-    size_t cls = (bytes + 15) / 16 - 1;
+    size_t cls = (bytes + arenaStep - 1) / arenaStep - 1;
     if (void *block = arenaFree[cls]) {
       arenaFree[cls] = *static_cast<void **>(block);
       return block;
     }
-    size_t size = (cls + 1) * 16;
+    size_t size = (cls + 1) * arenaStep;
     if (arenaCursor == nullptr || arenaCursor + size > arenaEnd) {
       void *chunk = mmap(nullptr, arenaChunkBytes, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -893,7 +903,7 @@ namespace alaska::vm {
       __libc_free(block);
       return;
     }
-    size_t cls = (bytes + 15) / 16 - 1;
+    size_t cls = (bytes + arenaStep - 1) / arenaStep - 1;
     *static_cast<void **>(block) = arenaFree[cls];
     arenaFree[cls] = block;
   }
@@ -973,8 +983,7 @@ namespace alaska::vm {
     int member = memberOf(record, hte);
     if (member >= 0) {
       record->hids()[member] |= goneBit;
-      record->live--;
-      if (record->live == 0) {
+      if (record->isEmpty()) {
         freeRecord(id);
       }
     }
@@ -1067,8 +1076,7 @@ namespace alaska::vm {
     if (record == nullptr) {
       fatal("the store is out of memory");
     }
-    record->count = uint16_t(cohort.count);
-    record->live = 0;
+    record->count = cohort.count;
     record->storedBytes = stored;
     record->encodingBits = uint32_t(encoding);
     memcpy(record->payload(), payload, stored);
@@ -1227,7 +1235,6 @@ namespace alaska::vm {
       releaseSlot(data);
       __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
 
-      record->live++;
       if (config.clean) {
         recordOfHid[hidOf(hte)] = id;
       }
@@ -1244,7 +1251,7 @@ namespace alaska::vm {
     if (storeBytes > storePeak) {
       storePeak = storeBytes;
     }
-    if (record->live == 0) {
+    if (record->isEmpty()) {
       freeRecord(id);
     }
   }
@@ -1885,8 +1892,7 @@ namespace alaska::vm {
       fatal("an out handle is not in its record");
     }
     record->hids()[member] |= goneBit;
-    record->live--;
-    if (record->live == 0) {
+    if (record->isEmpty()) {
       freeRecord(id);
     }
     if (config.clean) {
