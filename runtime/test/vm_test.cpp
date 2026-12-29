@@ -730,3 +730,42 @@ TEST(WordCodec, RoundTrip) {
     ASSERT_EQ(raw, back) << "round " << round;
   }
 }
+
+
+// The memory of the store follows its live records while their sizes change. Objects of one size
+// leave and die, and then larger ones take their place, so old holes never fit new records.
+TEST(VmStore, MemoryFollowsTheLiveRecords) {
+  ASSERT_TRUE(vm::configure("budget_kb=64,cohort=object,store=copy"));
+
+  uint64_t moved = vm::snapshot().recordsMoved;
+  uint64_t state = 5;
+  std::vector<std::pair<void *, size_t>> objects;
+  for (size_t size = 32; size <= 1024; size += 32) {
+    // Free nine of ten objects at random, then allocate 2 MB of the new size.
+    std::vector<std::pair<void *, size_t>> kept;
+    for (auto &object : objects) {
+      state = state * 6364136223846793005ul + 1442695040888963407ul;
+      if ((state >> 40) % 10 == 0) {
+        kept.push_back(object);
+      } else {
+        VmAllocator::hfree(object.first);
+      }
+    }
+    objects = kept;
+    for (size_t bytes = 0; bytes < 2 << 20; bytes += size) {
+      objects.push_back({VmAllocator::halloc(size), size});
+      fill(objects.back().first, size, uint32_t(size));
+    }
+    auto now = vm::snapshot();
+    EXPECT_LE(now.storeMemory, now.storeBytes * 115 / 100 + 8 * 64 * 1024) << "size " << size;
+  }
+  EXPECT_GT(vm::snapshot().recordsMoved, moved);
+
+  for (auto &object : objects) {
+    ASSERT_TRUE(check(object.first, object.second, uint32_t(object.second)));
+    VmAllocator::hfree(object.first);
+  }
+  EXPECT_EQ(vm::snapshot().storeBytes, 0u);
+  EXPECT_LE(vm::snapshot().storeMemory, 5u * 64 * 1024);
+  ASSERT_TRUE(vm::configure("budget_kb=0"));
+}

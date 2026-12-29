@@ -22,6 +22,7 @@
 // its CAS fail and keeps the object resident.
 
 #include <alaska/vm/CohortPage.hpp>
+#include <alaska/vm/StoreLog.hpp>
 #include <alaska/vm/Vm.hpp>
 #include <alaska/vm/WordCodec.hpp>
 
@@ -111,9 +112,11 @@ namespace alaska::vm {
     uint64_t compactEveryPercent = 12;
     // clean=on | off: keep the record after a swap-in and track writes with NO_WRITE (Vm.hpp).
     bool clean = false;
-    // arena=on | off: records up to 4 KB come from a size-class arena without block headers, or
-    // all records from glibc.
+    // arena=on | off: records up to 4 KB go to a compacted log (StoreLog.hpp), or all records come
+    // from glibc.
     bool arena = true;
+    // store_slack_pct: the holes of the log can take this percent of its live bytes.
+    uint32_t storeSlackPercent = 10;
     // dump=PATH: append the uncompressed bytes of each record to a file, for offline studies of
     // the store. For each record: the number of members and the raw bytes (32 bits each), then the
     // HID (32 bits) and the size class (32 bits) of each member, then the object bytes.
@@ -168,6 +171,7 @@ namespace alaska::vm {
     uint64_t trimObjectsOut;  // objects that left in a trim
     uint64_t minorCycles;     // minor faults, from the entry of handleFault to its end
     uint64_t promoteCycles;   // part of minorCycles: moves off a staging page
+    uint64_t recordsMoved;    // records that the compaction of the store copied
     uint64_t lockedSizes;     // usableSize calls that took the lock
   };
 
@@ -270,6 +274,8 @@ namespace alaska::vm {
         config.compactEveryPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "slack_pct") == 0) {
         config.slackPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "store_slack_pct") == 0) {
+        config.storeSlackPercent = strtoul(value, nullptr, 0);
       } else if (strcmp(item, "arena") == 0) {
         config.arena = strcmp(value, "on") == 0;
       } else if (strcmp(item, "dump") == 0) {
@@ -831,7 +837,8 @@ namespace alaska::vm {
   // names members by their index, so a member that is gone keeps its HID.
   static constexpr uint32_t goneBit = 1u << 31;
 
-  enum class Encoding { Copy, Lz4, Words };
+  // Free marks a record that was freed, until the log drops its bytes.
+  enum class Encoding { Copy, Lz4, Words, Free };
 
   struct Record {
     uint32_t count : 10;
@@ -873,67 +880,6 @@ namespace alaska::vm {
   static_assert(maxMembers < 1 << 10 && maxCohortBytes < 1 << 20 && Objects::classes <= 256);
 
 
-  // The memory of the store. Records up to 4 KB come from an arena with size classes in 8-byte
-  // steps and no header per block: a record knows its own size, so a free needs no lookup.
-  // Larger records come from glibc. With arena=off, every record comes from glibc.
-  static constexpr size_t arenaMaxBytes = 4096;
-  static constexpr size_t arenaChunkBytes = 1 << 20;
-  static constexpr size_t arenaStep = 8;
-  static void *arenaFree[arenaMaxBytes / arenaStep];
-  static char *arenaCursor = nullptr;
-  static char *arenaEnd = nullptr;
-
-
-  static bool inArena(size_t bytes) { return config.arena && bytes <= arenaMaxBytes; }
-
-
-  // The memory that a record of `bytes` takes: the arena block, or the glibc chunk (an 8-byte
-  // header, 16-byte alignment, 32 bytes at least).
-  static size_t footprint(size_t bytes) {
-    if (inArena(bytes)) {
-      return (bytes + arenaStep - 1) & ~(arenaStep - 1);
-    }
-    size_t chunk = (bytes + 8 + 15) & ~size_t(15);
-    return chunk < 32 ? 32 : chunk;
-  }
-
-
-  static void *storeAllocate(size_t bytes) {
-    if (!inArena(bytes)) {
-      return __libc_malloc(bytes);
-    }
-    size_t cls = (bytes + arenaStep - 1) / arenaStep - 1;
-    if (void *block = arenaFree[cls]) {
-      arenaFree[cls] = *static_cast<void **>(block);
-      return block;
-    }
-    size_t size = (cls + 1) * arenaStep;
-    if (arenaCursor == nullptr || arenaCursor + size > arenaEnd) {
-      void *chunk = mmap(nullptr, arenaChunkBytes, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      if (chunk == MAP_FAILED) {
-        return nullptr;
-      }
-      arenaCursor = static_cast<char *>(chunk);
-      arenaEnd = arenaCursor + arenaChunkBytes;
-    }
-    void *block = arenaCursor;
-    arenaCursor += size;
-    return block;
-  }
-
-
-  static void storeRelease(void *block, size_t bytes) {
-    if (!inArena(bytes)) {
-      __libc_free(block);
-      return;
-    }
-    size_t cls = (bytes + arenaStep - 1) / arenaStep - 1;
-    *static_cast<void **>(block) = arenaFree[cls];
-    arenaFree[cls] = block;
-  }
-
-
   // Records have IDs. An out HTE holds guardBase + id * 16, so the fault handler finds the
   // record from the HTE alone, and the address is in a PROT_NONE range.
   static constexpr uint64_t maxRecords = 1UL << 24;
@@ -960,6 +906,86 @@ namespace alaska::vm {
   }
 
 
+  static uint64_t outValue(uint32_t id) { return hteInvalid | hteOut | (guardBase + id * 16UL); }
+
+
+  static uint32_t recordIdOf(uint64_t value) {
+    return uint32_t((reinterpret_cast<uintptr_t>(addressOf(value)) - guardBase) / 16);
+  }
+
+
+  // With clean=on, the record of each clean object (resident, NO_WRITE set) and of each out
+  // object, by HID; 0 if none. The record keeps such a member live.
+  static uint32_t *recordOfHid = nullptr;
+
+
+  // The ID of a live record, from the HTE of a member that is not gone.
+  static uint32_t idOfRecord(Record *record) {
+    for (uint32_t i = 0; i < record->count; i++) {
+      uint32_t hid = record->hids()[i];
+      if (hid & goneBit) {
+        continue;
+      }
+      uint32_t id = config.clean ? recordOfHid[hid] : recordIdOf(load(hteOf(hid)));
+      if (recordTable[id] != record) {
+        fatal("a member of a record does not name it");
+      }
+      return id;
+    }
+    fatal("a live record has no members");
+  }
+
+
+  // The memory of the store. Records up to 4 KB go to the log. Larger records, and all records
+  // with arena=off, come from glibc.
+  static StoreLog storeLog;
+
+
+  static bool inLog(size_t bytes) { return config.arena && bytes <= StoreLog::maxBlock; }
+
+
+  // The memory that a live record of `bytes` takes: its place in the log, or the glibc chunk (an
+  // 8-byte header, 16-byte alignment, 32 bytes at least).
+  static size_t footprint(size_t bytes) {
+    if (inLog(bytes)) {
+      return StoreLog::round(bytes);
+    }
+    size_t chunk = (bytes + 8 + 15) & ~size_t(15);
+    return chunk < 32 ? 32 : chunk;
+  }
+
+
+  // This can move the other records of the log: a Record pointer from before the call is not valid
+  // after it.
+  static void *storeAllocate(size_t bytes) {
+    if (!inLog(bytes)) {
+      return __libc_malloc(bytes);
+    }
+    return storeLog.allocate(
+        bytes, config.storeSlackPercent,
+        [](void *block) {
+          return static_cast<Record *>(block)->totalBytes();
+        },
+        [](void *block) {
+          return static_cast<Record *>(block)->encoding() != Encoding::Free;
+        },
+        [](void *from, void *to) {
+          recordTable[idOfRecord(static_cast<Record *>(from))] = static_cast<Record *>(to);
+          stats.recordsMoved++;
+        });
+  }
+
+
+  static void storeRelease(Record *record, size_t bytes) {
+    if (!inLog(bytes)) {
+      __libc_free(record);
+      return;
+    }
+    record->encodingBits = uint32_t(Encoding::Free);
+    storeLog.release(record, bytes);
+  }
+
+
   static void freeRecord(uint32_t id) {
     Record *record = recordTable[id];
     size_t bytes = record->totalBytes();
@@ -968,14 +994,6 @@ namespace alaska::vm {
     storeRelease(record, bytes);
     recordTable[id] = reinterpret_cast<Record *>((uintptr_t(recordFreeHead) << 1) | 1);
     recordFreeHead = id;
-  }
-
-
-  static uint64_t outValue(uint32_t id) { return hteInvalid | hteOut | (guardBase + id * 16UL); }
-
-
-  static uint32_t recordIdOf(uint64_t value) {
-    return uint32_t((reinterpret_cast<uintptr_t>(addressOf(value)) - guardBase) / 16);
   }
 
 
@@ -989,11 +1007,6 @@ namespace alaska::vm {
     }
     return -1;
   }
-
-
-  // With clean=on, the record of each clean object (resident, NO_WRITE set) and of each out
-  // object, by HID; 0 if none. The record keeps such a member live.
-  static uint32_t *recordOfHid = nullptr;
 
 
   // Remove an object from the record that holds a copy of it (clean=on).
@@ -1132,6 +1145,8 @@ namespace alaska::vm {
         }
         break;
       }
+      case Encoding::Free:
+        fatal("a swap-in reads a free record");
     }
     return rawImage;
   }
@@ -2085,6 +2100,8 @@ namespace alaska::vm {
     out.writeFaults = stats.writeFaults;
     out.residentBytes = __atomic_load_n(&residentBytes, __ATOMIC_RELAXED);
     out.storeBytes = storeBytes;
+    out.storeMemory = storeLog.memory();
+    out.recordsMoved = stats.recordsMoved;
     return out;
   }
 
@@ -2134,6 +2151,7 @@ namespace alaska::vm {
     VM_PRINT("MINOR_CYCLES", minorCycles);
     VM_PRINT("PROMOTE_CYCLES", promoteCycles);
     VM_PRINT("LOCKED_SIZES", lockedSizes);
+    VM_PRINT("RECORDS_MOVED", recordsMoved);
 #undef VM_PRINT
 
     static const char *const stores[] = {"copy", "lz4", "mixed"};
@@ -2153,6 +2171,7 @@ namespace alaska::vm {
     alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix,
                    (long)__atomic_load_n(&residentBytes, __ATOMIC_RELAXED));
     alaska::printf("%s_STORE_BYTES=%lu\n", prefix, (unsigned long)storeBytes);
+    alaska::printf("%s_STORE_MEMORY=%lu\n", prefix, (unsigned long)storeLog.memory());
     alaska::printf("%s_STORE_PEAK=%lu\n", prefix, (unsigned long)storePeak);
     alaska::printf("%s_PAGE_BYTES=%lu\n", prefix,
                    (unsigned long)(alloc::pagesInUse() * alloc::pageBytes));

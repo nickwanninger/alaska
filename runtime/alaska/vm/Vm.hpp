@@ -137,7 +137,9 @@ namespace alaska::vm {
     uint64_t cleanOut;
     uint64_t writeFaults;
     int64_t residentBytes;
-    uint64_t storeBytes;
+    uint64_t storeBytes;    // the live records
+    uint64_t storeMemory;   // the pages of the log
+    uint64_t recordsMoved;  // by the compaction of the log
   };
   Snapshot snapshot();
 
