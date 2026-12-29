@@ -146,6 +146,16 @@ namespace alaska::vm {
     uint64_t gatherCycles;  // part of evictCycles: cohort formation (the pointer walk)
     uint64_t writeCycles;   // part of evictCycles: copy and compression into the record
     uint64_t readCycles;    // part of swapInCycles: decompression
+    // The steps of a swap-out, in evictions and in trims: the cold marks before the copy, the
+    // change of the HTEs after it, and the free of the slots.
+    uint64_t coldCycles;
+    uint64_t outCycles;
+    uint64_t freeCycles;
+    uint64_t trimCycles;      // part of compactCycles: trims of cohort pages, with their swap-outs
+    uint64_t trimObjectsOut;  // objects that left in a trim
+    uint64_t minorCycles;     // minor faults, from the entry of handleFault to its end
+    uint64_t promoteCycles;   // part of minorCycles: moves off a staging page
+    uint64_t lockedSizes;     // usableSize calls that took the lock
   };
 
   static inline uint64_t now() {
@@ -1062,6 +1072,7 @@ namespace alaska::vm {
   // so an access during the swap-out faults and its CAS wins; that member then stays resident.
   static void swapOutCohort() {
     uint64_t *values = cohortValues;
+    uint64_t coldStart = now();
     uint32_t kept = 0;
     bool marked = false;
     for (uint32_t i = 0; i < cohort.count; i++) {
@@ -1101,8 +1112,10 @@ namespace alaska::vm {
     }
 
     uint64_t writeStart = now();
+    stats.coldCycles += writeStart - coldStart;
     Record *record = writeRecord(cohort, values);
-    stats.writeCycles += now() - writeStart;
+    uint64_t outStart = now();
+    stats.writeCycles += outStart - writeStart;
     uint32_t id = newRecordId(record);
     uint64_t out = outValue(id);
 
@@ -1117,6 +1130,8 @@ namespace alaska::vm {
     }
     // No access may use an old translation once its slot is free.
     fence();
+    uint64_t freeStart = now();
+    stats.outCycles += freeStart - outStart;
 
     for (uint32_t i = 0; i < cohort.count; i++) {
       if (record->hids()[i] == 0) {
@@ -1137,6 +1152,7 @@ namespace alaska::vm {
       evictedSinceCompaction += size;
     }
 
+    stats.freeCycles += now() - freeStart;
     stats.recordsOut++;
     stats.storedBytesOut += record->storedBytes;
     storeBytes += footprint(record->totalBytes());
@@ -1646,7 +1662,10 @@ namespace alaska::vm {
       return;
     }
     uint64_t start = now();
+    uint64_t objectsBefore = stats.objectsOut;
     trimCohortPages();
+    stats.trimCycles += now() - start;
+    stats.trimObjectsOut += stats.objectsOut - objectsBefore;
     uint64_t interval = config.budgetBytes * config.compactEveryPercent / 100 * compactBackoff;
     if (evictedSinceCompaction < interval) {
       stats.compactCycles += now() - start;
@@ -1815,12 +1834,19 @@ namespace alaska::vm {
   size_t usableSize(void *handle) {
     auto *hte = reinterpret_cast<uint64_t *>(alaska::Mapping::from_handle(handle));
     uint64_t value = load(hte);
-    if (stateOf(value) != State::Out && !onCohortPage(addressOf(value))) {
-      return Objects::usableSize(addressOf(value));
+    if (stateOf(value) != State::Out) {
+      // An object never changes its size class. If the object did not move while this read its
+      // header, the header was the right one.
+      size_t resident = sizeAt(addressOf(value));
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (addressOf(load(hte)) == addressOf(value)) {
+        return resident;
+      }
     }
 
     // Under the lock, no other thread can bring the object back or move it.
     lock();
+    stats.lockedSizes++;
     value = load(hte);
     size_t size;
     if (stateOf(value) == State::Out) {
@@ -1869,7 +1895,8 @@ namespace alaska::vm {
           invalidate(hte);
           return true;
 
-        case State::Cold:
+        case State::Cold: {
+          uint64_t start = now();
           if (onCohortPage(addressOf(value)) && CohortPage::of(addressOf(value))->staging) {
             lock();
             if (load(hte) != value) {
@@ -1877,6 +1904,7 @@ namespace alaska::vm {
               continue;
             }
             promote(hte, value);
+            stats.promoteCycles += now() - start;
             unlock();
           } else {
             if (!swap(hte, value, value & ~(hteInvalid | htePrefetched))) {
@@ -1888,7 +1916,9 @@ namespace alaska::vm {
           if (value & htePrefetched) {
             __atomic_fetch_add(&stats.prefetchUsed, 1, __ATOMIC_RELAXED);
           }
+          __atomic_fetch_add(&stats.minorCycles, now() - start, __ATOMIC_RELAXED);
           return true;
+        }
 
         case State::Out:
           lock();
@@ -1976,6 +2006,14 @@ namespace alaska::vm {
     VM_PRINT("GATHER_CYCLES", gatherCycles);
     VM_PRINT("WRITE_CYCLES", writeCycles);
     VM_PRINT("READ_CYCLES", readCycles);
+    VM_PRINT("COLD_CYCLES", coldCycles);
+    VM_PRINT("OUT_CYCLES", outCycles);
+    VM_PRINT("FREE_CYCLES", freeCycles);
+    VM_PRINT("TRIM_CYCLES", trimCycles);
+    VM_PRINT("TRIM_OBJECTS_OUT", trimObjectsOut);
+    VM_PRINT("MINOR_CYCLES", minorCycles);
+    VM_PRINT("PROMOTE_CYCLES", promoteCycles);
+    VM_PRINT("LOCKED_SIZES", lockedSizes);
 #undef VM_PRINT
 
     static const char *const cohorts[] = {"object", "page", "reach", "near"};
