@@ -23,6 +23,7 @@
 
 #include <alaska/vm/CohortPage.hpp>
 #include <alaska/vm/Vm.hpp>
+#include <alaska/vm/WordCodec.hpp>
 
 #include <alaska/alloc/Region.hpp>
 // The fast-reset compression entry is in the static part of the LZ4 API.
@@ -56,7 +57,7 @@ namespace alaska::vm {
   //=========================
 
   enum class CohortKind { Object, Page, Reach, Near };
-  enum class StoreKind { Copy, Lz4 };
+  enum class StoreKind { Copy, Lz4, Mixed };
 
   static constexpr uint32_t maxDeferred = 4096;
 
@@ -83,7 +84,8 @@ namespace alaska::vm {
     bool staging = true;
     // pause: with place=cohort, this many program cycles without a placement end a group.
     uint64_t pause = 20000;
-    // store=copy | lz4
+    // store=copy | lz4 | mixed. mixed: the word codec (WordCodec.hpp) for records below 256 bytes,
+    // and LZ4 for the others. A record that a codec does not make smaller is stored as a copy.
     StoreKind store = StoreKind::Lz4;
     // prefetch=cold | hot: the state of the objects that a swap-in brings with the faulting
     // one. Cold costs a minor fault on first use and shows which prefetches the program uses.
@@ -248,6 +250,8 @@ namespace alaska::vm {
           config.store = StoreKind::Copy;
         } else if (strcmp(value, "lz4") == 0) {
           config.store = StoreKind::Lz4;
+        } else if (strcmp(value, "mixed") == 0) {
+          config.store = StoreKind::Mixed;
         } else {
           alaska::printf("VM: unknown store '%s'\n", value);
           return false;
@@ -796,14 +800,21 @@ namespace alaska::vm {
   //=========================
 
   // The bytes of one cohort. Redis objects average about 50 bytes, so the record is small: an
-  // 8-byte header, then the HID of each member (4 bytes; 0 when the member is no longer in the
-  // record: freed while out, stale, or detached), then the size class of each member (1 byte),
-  // then the payload: the object bytes in member order, copied or compressed. HID 0 is a slab
-  // descriptor entry, never a handle.
+  // 8-byte header, then the HID of each member (4 bytes, with goneBit set when the member is no
+  // longer in the record: freed while out, stale, or detached), then the size class of each member
+  // (1 byte), then the payload: the object bytes in member order, copied or packed. The word codec
+  // names members by their index, so a member that is gone keeps its HID.
+  static constexpr uint32_t goneBit = 1u << 31;
+
+  enum class Encoding { Copy, Lz4, Words };
+
   struct Record {
     uint16_t count;
     uint16_t live;
-    uint32_t storedBytes;
+    uint32_t storedBytes : 30;
+    uint32_t encodingBits : 2;
+
+    Encoding encoding() const { return Encoding(encodingBits); }
 
     uint32_t *hids() { return reinterpret_cast<uint32_t *>(this + 1); }
     uint8_t *classes() { return reinterpret_cast<uint8_t *>(hids() + count); }
@@ -961,7 +972,7 @@ namespace alaska::vm {
     Record *record = recordTable[id];
     int member = memberOf(record, hte);
     if (member >= 0) {
-      record->hids()[member] = 0;
+      record->hids()[member] |= goneBit;
       record->live--;
       if (record->live == 0) {
         freeRecord(id);
@@ -975,6 +986,37 @@ namespace alaska::vm {
   static char rawImage[maxCohortBytes];
   static char packedImage[LZ4_COMPRESSBOUND(maxCohortBytes)];
   static LZ4_stream_t lz4State;
+
+
+  // Records below this size use the word codec with store=mixed.
+  static constexpr uint32_t wordCodecLimit = 256;
+
+
+  // Pack the raw image into packedImage, and return the packed size.
+  static uint32_t packLz4(uint32_t raw) {
+    // The fast reset does not clear the 16 KB hash table on each call; records are a few hundred
+    // bytes, so a full clear would cost more than the compression.
+    static bool lz4Ready = false;
+    if (!lz4Ready) {
+      LZ4_initStream(&lz4State, sizeof(lz4State));
+      lz4Ready = true;
+    }
+    int packed = LZ4_compress_fast_extState_fastReset(&lz4State, rawImage, packedImage, raw,
+                                                      sizeof(packedImage), 1);
+    if (packed <= 0) {
+      fatal("LZ4 compression failed");
+    }
+    return packed;
+  }
+
+
+  static uint32_t packWords(const Cohort &cohort, uint32_t raw) {
+    uint32_t hids[wordCodecLimit / 16];
+    for (uint32_t i = 0; i < cohort.count; i++) {
+      hids[i] = uint32_t(hidOf(cohort.members[i]));
+    }
+    return WordCodec::pack(hids, cohort.count, rawImage, raw, packedImage);
+  }
 
 
   // Append the raw image of a cohort to the dump file (dump=PATH).
@@ -1010,21 +1052,15 @@ namespace alaska::vm {
 
     const char *payload = rawImage;
     uint32_t stored = raw;
-    if (config.store == StoreKind::Lz4) {
-      // The fast reset does not clear the 16 KB hash table on each call; records are a few
-      // hundred bytes, so a full clear would cost more than the compression.
-      static bool lz4Ready = false;
-      if (!lz4Ready) {
-        LZ4_initStream(&lz4State, sizeof(lz4State));
-        lz4Ready = true;
+    Encoding encoding = Encoding::Copy;
+    if (config.store != StoreKind::Copy) {
+      bool words = config.store == StoreKind::Mixed && raw < wordCodecLimit;
+      uint32_t packed = words ? packWords(cohort, raw) : packLz4(raw);
+      if (packed < raw) {
+        payload = packedImage;
+        stored = packed;
+        encoding = words ? Encoding::Words : Encoding::Lz4;
       }
-      int packed = LZ4_compress_fast_extState_fastReset(&lz4State, rawImage, packedImage, raw,
-                                                        sizeof(packedImage), 1);
-      if (packed <= 0) {
-        fatal("LZ4 compression failed");
-      }
-      payload = packedImage;
-      stored = packed;
     }
 
     auto *record = static_cast<Record *>(storeAllocate(Record::bytesFor(cohort.count, stored)));
@@ -1034,12 +1070,13 @@ namespace alaska::vm {
     record->count = uint16_t(cohort.count);
     record->live = 0;
     record->storedBytes = stored;
+    record->encodingBits = uint32_t(encoding);
     memcpy(record->payload(), payload, stored);
 
     // The members start as not in the record; swapOut adds each one whose HTE it changes.
     for (uint32_t i = 0; i < cohort.count; i++) {
       size_t cls = classAt(addressOf(values[i]));
-      record->hids()[i] = 0;
+      record->hids()[i] = uint32_t(hidOf(cohort.members[i])) | goneBit;
       record->classes()[i] = uint8_t(cls);
     }
     return record;
@@ -1048,13 +1085,20 @@ namespace alaska::vm {
 
   // The object bytes of a record, decompressed if needed.
   static const char *readRecord(Record *record) {
-    if (config.store == StoreKind::Copy) {
-      return record->payload();
-    }
-    int raw =
-        LZ4_decompress_safe(record->payload(), rawImage, record->storedBytes, sizeof(rawImage));
-    if (raw != int(record->rawBytes())) {
-      fatal("LZ4 decompression failed");
+    switch (record->encoding()) {
+      case Encoding::Copy:
+        return record->payload();
+      case Encoding::Words:
+        WordCodec::unpack(record->hids(), record->payload(), rawImage, record->rawBytes());
+        break;
+      case Encoding::Lz4: {
+        int raw =
+            LZ4_decompress_safe(record->payload(), rawImage, record->storedBytes, sizeof(rawImage));
+        if (raw != int(record->rawBytes())) {
+          fatal("LZ4 decompression failed");
+        }
+        break;
+      }
     }
     return rawImage;
   }
@@ -1166,7 +1210,7 @@ namespace alaska::vm {
         continue;
       }
       invalidateLater(hte);
-      record->hids()[i] = uint32_t(hidOf(hte));
+      record->hids()[i] &= ~goneBit;
     }
     // No access may use an old translation once its slot is free.
     fence();
@@ -1174,7 +1218,7 @@ namespace alaska::vm {
     stats.outCycles += freeStart - outStart;
 
     for (uint32_t i = 0; i < cohort.count; i++) {
-      if (record->hids()[i] == 0) {
+      if (record->hids()[i] & goneBit) {
         continue;
       }
       uint64_t *hte = cohort.members[i];
@@ -1368,7 +1412,7 @@ namespace alaska::vm {
       size_t size = Objects::classSize(sizeClass);
       const char *bytes = image + offset;
       offset += size;
-      if (hid == 0) {
+      if (hid & goneBit) {
         continue;
       }
       uint64_t *hte = hteOf(hid);
@@ -1840,7 +1884,7 @@ namespace alaska::vm {
     if (member < 0) {
       fatal("an out handle is not in its record");
     }
-    record->hids()[member] = 0;
+    record->hids()[member] |= goneBit;
     record->live--;
     if (record->live == 0) {
       freeRecord(id);
@@ -2059,6 +2103,7 @@ namespace alaska::vm {
     VM_PRINT("LOCKED_SIZES", lockedSizes);
 #undef VM_PRINT
 
+    static const char *const stores[] = {"copy", "lz4", "mixed"};
     static const char *const cohorts[] = {"object", "page", "reach", "near"};
     alaska::printf("%s_BUDGET_KB=%lu\n", prefix, (unsigned long)(config.budgetBytes / 1024));
     alaska::printf("%s_COHORT=%s\n", prefix, cohorts[int(config.cohort)]);
@@ -2070,7 +2115,7 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_EVICT=%s\n", prefix, config.cohortEvict ? "on" : "off");
     alaska::printf("%s_PAUSE=%lu\n", prefix, (unsigned long)config.pause);
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
-    alaska::printf("%s_STORE=%s\n", prefix, config.store == StoreKind::Lz4 ? "lz4" : "copy");
+    alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
     alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix,
                    (long)__atomic_load_n(&residentBytes, __ATOMIC_RELAXED));

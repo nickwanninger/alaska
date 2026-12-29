@@ -5,6 +5,7 @@
 
 #include <alaska/vm/CohortPage.hpp>
 #include <alaska/vm/Vm.hpp>
+#include <alaska/vm/WordCodec.hpp>
 #include <rt/Allocator.hpp>
 
 #include <iostream>
@@ -355,7 +356,10 @@ INSTANTIATE_TEST_SUITE_P(
                       "cohort=near:16,store=lz4,place=cohort,prefetch=hot",
                       "cohort=reach:16,store=lz4,place=cohort,staging=off,prefetch=hot,defer=64",
                       "cohort=near:16,store=lz4,place=cohort,staging=off",
-                      "cohort=near:16,store=lz4,place=cohort,clean=on",
+                      "cohort=reach:16,store=mixed",
+                      "cohort=reach:16,store=mixed,place=cohort,defer=64",
+                      "cohort=reach:16,store=mixed,place=cohort,clean=on",
+                      "cohort=object,store=mixed", "cohort=near:16,store=lz4,place=cohort,clean=on",
                       "cohort=reach:16,store=lz4,place=cohort,cohort_evict=off",
                       "cohort=reach:16,store=lz4,defer=256", "cohort=reach:16,store=lz4,defer=4096",
                       "cohort=reach:16,store=lz4,place=cohort,defer=64",
@@ -651,4 +655,78 @@ TEST(VmPlace, WholeCohortComesBackHot) {
     VmAllocator::hfree(node);
   }
   ASSERT_TRUE(vm::configure("budget_kb=0"));
+}
+
+
+// Every kind of word comes back, also when members of the record are gone.
+TEST(WordCodec, RoundTrip) {
+  uint64_t state = 7;
+  auto next = [&] {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+  };
+
+  for (int round = 0; round < 20000; round++) {
+    uint32_t hids[16];
+    uint32_t count = 1 + next() % 16;
+    for (uint32_t i = 0; i < count; i++) {
+      hids[i] = uint32_t(next()) & vm::WordCodec::hidMask;
+    }
+
+    std::vector<uint64_t> raw(2 * (1 + next() % 64));
+    for (size_t i = 0; i < raw.size(); i++) {
+      uint64_t value = next();
+      uint64_t handle = 2UL << 62 | uint64_t(hids[value % count]) << 32;
+      switch (next() % 11) {
+        case 0:
+          raw[i] = 0;
+          break;
+        case 1:
+          raw[i] = i ? raw[i - 1] : 0;
+          break;
+        case 2:
+          raw[i] = value & 0xff;
+          break;
+        case 3:
+          raw[i] = uint32_t(value);
+          break;
+        case 4:
+          raw[i] = (value & 0xff) * 0x0101010101010101UL;
+          break;
+        case 5:
+          raw[i] = value & (0xffUL << (8 * (value >> 61)));
+          break;
+        case 6:
+          raw[i] = handle;
+          break;
+        case 7:
+          raw[i] = handle | (value >> 56);
+          break;
+        case 8:
+          raw[i] = handle | uint32_t(value);
+          break;
+        case 9:
+          raw[i] = 2UL << 62 | value >> 2;
+          break;
+        case 10:
+          raw[i] = value;
+          break;
+      }
+    }
+
+    size_t bytes = raw.size() * 8;
+    std::vector<char> packed(vm::WordCodec::bound(bytes) + 1, 0x5a);
+    size_t size = vm::WordCodec::pack(hids, count, (char *)raw.data(), bytes, packed.data());
+    ASSERT_LE(size, vm::WordCodec::bound(bytes));
+    ASSERT_EQ(packed.back(), 0x5a);
+
+    for (uint32_t i = 0; i < count; i++) {
+      hids[i] |= uint32_t(next() & 1) << 31;
+    }
+    std::vector<uint64_t> back(raw.size());
+    vm::WordCodec::unpack(hids, packed.data(), (char *)back.data(), bytes);
+    ASSERT_EQ(raw, back) << "round " << round;
+  }
 }
