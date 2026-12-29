@@ -74,6 +74,11 @@ namespace alaska::vm {
     // place=sized | cohort: where a swap-in puts objects. sized: in the size-class pages of the
     // allocator. cohort: in cohort pages, which also give the cohort of their objects.
     bool placeCohort = false;
+    // staging=on | off: with place=cohort, where the prefetched members of a swap-in go. on: to a
+    // staging page, and each moves to the Used page at its first use. off: to the Used page with
+    // the faulting object, in the order of the record. With prefetch=hot, a swap-in then costs no
+    // later faults, but members that the program does not use stay in the group.
+    bool staging = true;
     // pause: with place=cohort, this many program cycles without a placement end a group.
     uint64_t pause = 20000;
     // store=copy | lz4
@@ -228,6 +233,8 @@ namespace alaska::vm {
         }
       } else if (strcmp(item, "place") == 0) {
         config.placeCohort = strcmp(value, "cohort") == 0;
+      } else if (strcmp(item, "staging") == 0) {
+        config.staging = strcmp(value, "on") == 0;
       } else if (strcmp(item, "pause") == 0) {
         config.pause = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "store") == 0) {
@@ -1321,7 +1328,7 @@ namespace alaska::vm {
     alaska::RuntimeCache::OwnerPolicy::attach(cache());
 
     size_t offset = 0;
-    bool firstStaged = true;
+    bool firstPlaced = true;
     for (uint32_t i = 0; i < record->count; i++) {
       uint32_t hid = record->hids()[i];
       uint8_t sizeClass = record->classes()[i];
@@ -1339,11 +1346,14 @@ namespace alaska::vm {
       void *data;
       if (!config.placeCohort) {
         data = allocateSized(hte, sizeClass);
+      } else if (!config.staging) {
+        data = firstPlaced ? appendUsed(hte, sizeClass) : appendTo(Used, hte, sizeClass, false);
+        firstPlaced = false;
       } else if (hte == faulting) {
         data = appendUsed(hte, sizeClass);
       } else {
-        data = appendTo(Staging, hte, sizeClass, firstStaged);
-        firstStaged = false;
+        data = appendTo(Staging, hte, sizeClass, firstPlaced);
+        firstPlaced = false;
       }
       memcpy(data, bytes, size);
 
@@ -2022,6 +2032,7 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_MAX=%u\n", prefix, config.cohortMax);
     alaska::printf("%s_DEFER=%u\n", prefix, config.defer);
     alaska::printf("%s_PLACE=%s\n", prefix, config.placeCohort ? "cohort" : "sized");
+    alaska::printf("%s_STAGING=%s\n", prefix, config.staging ? "on" : "off");
     alaska::printf("%s_COHORT_PCT=%lu\n", prefix, (unsigned long)config.cohortPercent);
     alaska::printf("%s_COHORT_EVICT=%s\n", prefix, config.cohortEvict ? "on" : "off");
     alaska::printf("%s_PAUSE=%lu\n", prefix, (unsigned long)config.pause);
