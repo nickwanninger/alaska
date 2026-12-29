@@ -343,7 +343,27 @@ namespace alaska::vm {
   }
 
 
-  static uint64_t load(uint64_t *hte) { return __atomic_load_n(hte, __ATOMIC_ACQUIRE); }
+  // Read an HTE without a fence. The readers use the value as an address (the object, its header,
+  // its page), and both RISC-V and x86 order a load after the load that gave its address. All
+  // other state of the VM is under the lock. An acquire load is a load and a fence on RISC-V, and
+  // a fence empties the pipeline of BOOM; malloc, free and malloc_usable_size come through here.
+  static uint64_t load(uint64_t *hte) { return __atomic_load_n(hte, __ATOMIC_RELAXED); }
+
+
+  // The address of `hte`, computed from `value`, so that a load from it comes after the load that
+  // gave `value`.
+  static uint64_t *after(uint64_t value, uint64_t *hte) {
+#if defined(__riscv)
+    uint64_t zero;
+    __asm__ volatile("xor %0, %1, %1" : "=r"(zero) : "r"(value));
+    return hte + zero;
+#else
+    // x86 keeps the order of loads; this stops the compiler.
+    __atomic_signal_fence(__ATOMIC_ACQUIRE);
+    (void)value;
+    return hte;
+#endif
+  }
 
 
   static bool swap(uint64_t *hte, uint64_t expected, uint64_t desired) {
@@ -414,36 +434,39 @@ namespace alaska::vm {
   }
 
 
-  // The CLOCK hand: the next HID to visit.
-  static uint64_t hand = 0;
+  // The CLOCK hand: the next HTE to visit, and the end of the entries that its slab handed out
+  // when the hand came to it. Only the lock holder moves the hand.
+  static uint64_t handSlab = 0;
+  static uint64_t *handNext = nullptr;
+  static uint64_t *handEnd = nullptr;
 
-  // Advance the hand by one entry. Returns the HTE of the entry it passes, or null if that
-  // entry is a slab descriptor or in a slab that is not reserved.
-  static uint64_t *advanceHand() {
+  // Move the hand to the first entry of the next reserved slab. Returns false if there is none.
+  static bool advanceSlab() {
     uint64_t slabs = alloc::slabHighWater();
-    if (slabs == 0) {
-      return nullptr;
+    for (uint64_t i = 0; i < slabs; i++) {
+      handSlab = handSlab + 1 < slabs ? handSlab + 1 : 0;
+      uintptr_t base = alloc::slabBase + handSlab * alloc::slabBytes;
+      if (!alloc::isReservedSlab(base)) {
+        continue;
+      }
+      // The slab never handed out the entries from its cursor on.
+      handNext = reinterpret_cast<uint64_t *>(base) + firstEntry;
+      handEnd = reinterpret_cast<uint64_t *>(reinterpret_cast<alloc::Slab *>(base)->cursor);
+      if (handNext < handEnd) {
+        return true;
+      }
     }
+    handNext = handEnd = nullptr;
+    return false;
+  }
 
-    uint64_t total = slabs * entriesPerSlab;
-    uint64_t hid = hand % total;
-    hand = (hid + 1) % total;
 
-    if (hid % entriesPerSlab < firstEntry) {
+  // Advance the hand by one entry. Returns the HTE that it passes, or null if no slab has one.
+  static uint64_t *advanceHand() {
+    if (handNext == handEnd && !advanceSlab()) {
       return nullptr;
     }
-    auto *hte = hteOf(hid);
-    if (!alloc::isReservedSlab(reinterpret_cast<uintptr_t>(hte))) {
-      return nullptr;
-    }
-
-    // The slab never handed out the entries from its cursor on: go to the next slab.
-    auto *slab = alloc::Slab::of(reinterpret_cast<MappingSlot *>(hte));
-    if (reinterpret_cast<uintptr_t>(hte) >= slab->cursor) {
-      hand = (hid / entriesPerSlab + 1) * entriesPerSlab % total;
-      return nullptr;
-    }
-    return hte;
+    return handNext++;
   }
 
 
@@ -470,9 +493,11 @@ namespace alaska::vm {
   static uint64_t isCohort[pageRangePages / 64];
 
 
+  // `data` comes from an HTE that was written after the bit of its page, so this needs no fence
+  // (see load).
   static bool onCohortPage(const void *data) {
     uint64_t index = (reinterpret_cast<uintptr_t>(data) - alloc::pageRangeBase) / alloc::pageBytes;
-    return (__atomic_load_n(&isCohort[index / 64], __ATOMIC_ACQUIRE) >> (index % 64)) & 1;
+    return (__atomic_load_n(&isCohort[index / 64], __ATOMIC_RELAXED) >> (index % 64)) & 1;
   }
 
 
@@ -1350,13 +1375,14 @@ namespace alaska::vm {
   }
 
 
-  static int64_t lowMark() { return int64_t(config.budgetBytes * config.lowPercent / 100); }
+  // The resident bytes at which an eviction stops. configure() sets it.
+  static int64_t lowMark = 0;
 
 
   // Evict until `bytes` more fit under the low mark.
   static void makeSpace(int64_t bytes) {
     uint64_t start = now();
-    while (__atomic_load_n(&residentBytes, __ATOMIC_RELAXED) + bytes > lowMark()) {
+    while (__atomic_load_n(&residentBytes, __ATOMIC_RELAXED) + bytes > lowMark) {
       if (!evictOne()) {
         break;
       }
@@ -1798,6 +1824,8 @@ namespace alaska::vm {
       return true;
     }
 
+    lowMark = int64_t(config.budgetBytes * config.lowPercent / 100);
+
     if (guardBase == 0) {
       void *guard = mmap(nullptr, maxRecords * 16, PROT_NONE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -1931,8 +1959,7 @@ namespace alaska::vm {
       // An object never changes its size class. If the object did not move while this read its
       // header, the header was the right one.
       size_t resident = sizeAt(addressOf(value));
-      __atomic_thread_fence(__ATOMIC_ACQUIRE);
-      if (addressOf(load(hte)) == addressOf(value)) {
+      if (addressOf(load(after(resident, hte))) == addressOf(value)) {
         return resident;
       }
     }

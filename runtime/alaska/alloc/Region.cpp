@@ -53,7 +53,7 @@ namespace alaska::alloc {
   static constexpr uintptr_t wordBits = 64;
 
   // One bit per slab in the encodable range. Only reserveSlab and releaseSlab write it, under
-  // slabLock. Readers use acquire loads.
+  // slabLock. Readers use relaxed loads (see isSlabBitSet).
   static uint64_t reservedSlabs[slabCount / wordBits];
   static pthread_mutex_t slabLock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -72,8 +72,10 @@ namespace alaska::alloc {
   static int handleTableDevice = -1;
 
 
+  // No fence: the bit says only that the slab is reserved. A reader gets an entry of the slab from
+  // the thread that took it, and that hand-off orders the contents.
   static bool isSlabBitSet(uintptr_t index) {
-    uint64_t word = __atomic_load_n(&reservedSlabs[index / wordBits], __ATOMIC_ACQUIRE);
+    uint64_t word = __atomic_load_n(&reservedSlabs[index / wordBits], __ATOMIC_RELAXED);
     return (word >> (index % wordBits)) & 1;
   }
 
@@ -183,7 +185,7 @@ namespace alaska::alloc {
   }
 
 
-  uintptr_t slabHighWater() { return __atomic_load_n(&highWater, __ATOMIC_ACQUIRE); }
+  uintptr_t slabHighWater() { return __atomic_load_n(&highWater, __ATOMIC_RELAXED); }
 
 
   int handleTableDescriptor() { return handleTableDevice; }
