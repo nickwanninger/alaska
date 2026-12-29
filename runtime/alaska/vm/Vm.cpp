@@ -970,17 +970,33 @@ namespace alaska::vm {
 
   // The memory of the store. Records up to 4 KB go to the log. Larger records, and all records
   // with arena=off, come from glibc.
-  static StoreLog storeLog;
+  struct LogOwner {
+    static size_t sizeOf(const void *block) { return recordOf(block)->totalBytes(); }
+
+    static bool isLive(const void *block) { return recordOf(block)->encoding() != Encoding::Free; }
+
+    static void moved(void *from, void *to) {
+      recordTable[idOfRecord(recordOf(from))] = recordOf(to);
+      stats.recordsMoved++;
+    }
+
+    static Record *recordOf(const void *block) {
+      return static_cast<Record *>(const_cast<void *>(block));
+    }
+  };
+
+  using RecordLog = StoreLog<LogOwner>;
+  static RecordLog storeLog;
 
 
-  static bool inLog(size_t bytes) { return config.arena && bytes <= StoreLog::maxBlock; }
+  static bool inLog(size_t bytes) { return config.arena && bytes <= RecordLog::maxBlock; }
 
 
   // The memory that a live record of `bytes` takes: its place in the log, or the glibc chunk (an
   // 8-byte header, 16-byte alignment, 32 bytes at least).
   static size_t footprint(size_t bytes) {
     if (inLog(bytes)) {
-      return StoreLog::round(bytes);
+      return RecordLog::round(bytes);
     }
     size_t chunk = (bytes + 8 + 15) & ~size_t(15);
     return chunk < 32 ? 32 : chunk;
@@ -993,18 +1009,7 @@ namespace alaska::vm {
     if (!inLog(bytes)) {
       return __libc_malloc(bytes);
     }
-    return storeLog.allocate(
-        bytes, config.storeSlackPercent,
-        [](void *block) {
-          return static_cast<Record *>(block)->totalBytes();
-        },
-        [](void *block) {
-          return static_cast<Record *>(block)->encoding() != Encoding::Free;
-        },
-        [](void *from, void *to) {
-          recordTable[idOfRecord(static_cast<Record *>(from))] = static_cast<Record *>(to);
-          stats.recordsMoved++;
-        });
+    return storeLog.allocate(bytes, config.storeSlackPercent);
   }
 
 
@@ -1014,7 +1019,7 @@ namespace alaska::vm {
       return;
     }
     record->encodingBits = uint32_t(Encoding::Free);
-    storeLog.release(record, bytes);
+    storeLog.release(record);
   }
 
 
