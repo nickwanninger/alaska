@@ -126,8 +126,8 @@ namespace alaska::vm {
     uint64_t faultDelay = 0;
   };
 
-  // Event counters. Only the thread that holds the lock writes them, except the minor fault
-  // counters, which use atomic adds.
+  // Event counters. Only the thread that holds the lock writes them, except the counters of minor
+  // faults and first writes (see count()).
   struct Stats {
     uint64_t minorFaults;
     uint64_t prefetchUsed;  // minor faults on objects that a swap-in prefetched
@@ -193,10 +193,42 @@ namespace alaska::vm {
   static Stats marked;
 
   // Gauges.
-  static int64_t residentBytes = 0;  // atomic
+  //
+  // The resident bytes are the sum of a shared count and one part in each thread. malloc and free
+  // change only the part of their thread: BOOM empties its pipeline for an atomic instruction. A
+  // thread adds its part to the shared count when it reaches 4 KB, so the shared count is wrong by
+  // less than 4 KB for each thread. The part of a thread that exits is lost.
+  static int64_t sharedResident = 0;  // atomic
+  static __thread __attribute__((tls_model("initial-exec"))) int64_t threadResident = 0;
+  static constexpr int64_t publishBytes = 4096;
   static uint64_t storeBytes = 0;
   static uint64_t storePeak = 0;
   static uint64_t recordsLive = 0;
+
+  // Change the resident bytes, and return them as this thread sees them.
+  static inline int64_t addResident(int64_t bytes) {
+    int64_t part = threadResident + bytes;
+    if (part >= publishBytes || part <= -publishBytes) [[unlikely]] {
+      threadResident = 0;
+      return __atomic_add_fetch(&sharedResident, part, __ATOMIC_RELAXED);
+    }
+    threadResident = part;
+    return __atomic_load_n(&sharedResident, __ATOMIC_RELAXED) + part;
+  }
+
+
+  static inline int64_t residentBytes() {
+    return __atomic_load_n(&sharedResident, __ATOMIC_RELAXED) + threadResident;
+  }
+
+
+  // Add to a counter that several threads write without the lock. Two threads at the same time
+  // can lose a count, which is cheaper than an atomic instruction in each minor fault.
+  static inline void count(uint64_t &counter, uint64_t amount) {
+    __atomic_store_n(&counter, __atomic_load_n(&counter, __ATOMIC_RELAXED) + amount,
+                     __ATOMIC_RELAXED);
+  }
+
 
   // Bytes evicted since the last compaction (see compact_every_pct).
   static uint64_t evictedSinceCompaction = 0;
@@ -1186,7 +1218,7 @@ namespace alaska::vm {
     void *data = addressOf(cold);
     size_t size = sizeAt(data);
     releaseSlot(data);
-    __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+    addResident(-int64_t(size));
     stats.objectsOut++;
     stats.cleanOut++;
     stats.bytesOut += size;
@@ -1273,7 +1305,7 @@ namespace alaska::vm {
       void *data = addressOf(values[i]);
       size_t size = sizeAt(data);
       releaseSlot(data);
-      __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+      addResident(-int64_t(size));
 
       if (config.clean) {
         recordOfHid[hidOf(hte)] = id;
@@ -1397,7 +1429,7 @@ namespace alaska::vm {
   // Evict until `bytes` more fit under the low mark.
   static void makeSpace(int64_t bytes) {
     uint64_t start = now();
-    while (__atomic_load_n(&residentBytes, __ATOMIC_RELAXED) + bytes > lowMark) {
+    while (residentBytes() + bytes > lowMark) {
       if (!evictOne()) {
         break;
       }
@@ -1495,7 +1527,7 @@ namespace alaska::vm {
       __atomic_store_n(hte, value, __ATOMIC_RELEASE);
       invalidateLater(hte);
 
-      __atomic_fetch_add(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+      addResident(int64_t(size));
       stats.objectsIn++;
       stats.bytesIn += size;
     }
@@ -1879,7 +1911,7 @@ namespace alaska::vm {
 
 
   void reserve(size_t bytes) {
-    int64_t now = __atomic_add_fetch(&residentBytes, int64_t(bytes), __ATOMIC_RELAXED);
+    int64_t now = addResident(int64_t(bytes));
     if (now <= int64_t(config.budgetBytes)) {
       return;
     }
@@ -1897,7 +1929,7 @@ namespace alaska::vm {
     uint64_t value = load(hte);
     if (stateOf(value) != State::Out && !onCohortPage(addressOf(value))) {
       size_t size = Objects::usableSize(addressOf(value));
-      __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+      addResident(-int64_t(size));
       if (config.clean && recordOfHid[hidOf(hte)] != 0) {
         lock();
         detach(hte);
@@ -1911,7 +1943,7 @@ namespace alaska::vm {
     if (stateOf(value) != State::Out && onCohortPage(addressOf(value))) {
       // The allocator does not know cohort pages, so the VM frees the slot and the mapping.
       void *data = addressOf(value);
-      __atomic_fetch_sub(&residentBytes, int64_t(sizeAt(data)), __ATOMIC_RELAXED);
+      addResident(-int64_t(sizeAt(data)));
       if (config.clean) {
         detach(hte);
       }
@@ -1924,7 +1956,7 @@ namespace alaska::vm {
       // A swap-in ran between the two loads.
       unlock();
       size_t size = Objects::usableSize(addressOf(value));
-      __atomic_fetch_sub(&residentBytes, int64_t(size), __ATOMIC_RELAXED);
+      addResident(-int64_t(size));
       return false;
     }
 
@@ -2023,7 +2055,7 @@ namespace alaska::vm {
               continue;
             }
             invalidate(hte);
-            __atomic_fetch_add(&stats.writeFaults, 1, __ATOMIC_RELAXED);
+            count(stats.writeFaults, 1);
             return true;
           }
           // Another thread fixed the entry first. The HTLB may still hold the invalid entry.
@@ -2047,11 +2079,11 @@ namespace alaska::vm {
             }
             invalidate(hte);
           }
-          __atomic_fetch_add(&stats.minorFaults, 1, __ATOMIC_RELAXED);
+          count(stats.minorFaults, 1);
           if (value & htePrefetched) {
-            __atomic_fetch_add(&stats.prefetchUsed, 1, __ATOMIC_RELAXED);
+            count(stats.prefetchUsed, 1);
           }
-          __atomic_fetch_add(&stats.minorCycles, now() - start, __ATOMIC_RELAXED);
+          count(stats.minorCycles, now() - start);
           return true;
         }
 
@@ -2098,7 +2130,7 @@ namespace alaska::vm {
     out.promotions = stats.promotions;
     out.cleanOut = stats.cleanOut;
     out.writeFaults = stats.writeFaults;
-    out.residentBytes = __atomic_load_n(&residentBytes, __ATOMIC_RELAXED);
+    out.residentBytes = residentBytes();
     out.storeBytes = storeBytes;
     out.storeMemory = storeLog.memory();
     out.recordsMoved = stats.recordsMoved;
@@ -2168,8 +2200,7 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
-    alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix,
-                   (long)__atomic_load_n(&residentBytes, __ATOMIC_RELAXED));
+    alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix, (long)residentBytes());
     alaska::printf("%s_STORE_BYTES=%lu\n", prefix, (unsigned long)storeBytes);
     alaska::printf("%s_STORE_MEMORY=%lu\n", prefix, (unsigned long)storeLog.memory());
     alaska::printf("%s_STORE_PEAK=%lu\n", prefix, (unsigned long)storePeak);
