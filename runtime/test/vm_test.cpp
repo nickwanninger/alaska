@@ -518,7 +518,7 @@ TEST(VmPlace, CohortsFollowTheUse) {
 // leave and come back many times.
 TEST(VmPlace, PagesStayNearTheBudget) {
   for (bool place : {false, true}) {
-    std::string spec = "budget_kb=4096,cohort=reach:16,store=lz4,compact_every_pct=12,place=";
+    std::string spec = "budget_kb=4096,cohort=reach:16,store=lz4,place=";
     spec += place ? "cohort" : "sized";
     // VM_PLACE_KEYS adds configuration keys, and VM_PLACE_STATS prints the counters.
     if (const char *keys = getenv("VM_PLACE_KEYS")) {

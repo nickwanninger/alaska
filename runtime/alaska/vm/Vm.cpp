@@ -95,9 +95,11 @@ namespace alaska::vm {
     // cohort_evict=on | off: a trim evicts the cold objects of a sparse cohort page, with their
     // cohorts, and copies only the hot ones. Off: it copies all of them.
     bool cohortEvict = true;
-    // compact_every_pct: a compaction runs at most once per this percent of the budget in
-    // evicted bytes. A compaction scans every page of the cache, so it must be rare.
-    uint64_t compactEveryPercent = 50;
+    // compact_every_pct: a compaction of the size-class pages runs at most once per this percent
+    // of the budget in evicted bytes. It scans every page of the cache, so it must be rare. The
+    // interval doubles, up to four times this value, while a compaction releases less than 2 %
+    // of the pages, and starts again at this value when one releases more.
+    uint64_t compactEveryPercent = 12;
     // clean=on | off: keep the record after a swap-in and track writes with NO_WRITE (Vm.hpp).
     bool clean = false;
     // arena=on | off: records up to 4 KB come from a size-class arena without block headers, or
@@ -171,6 +173,8 @@ namespace alaska::vm {
 
   // Bytes evicted since the last compaction (see compact_every_pct).
   static uint64_t evictedSinceCompaction = 0;
+  // The factor on compact_every_pct: 1, 2 or 4.
+  static uint64_t compactBackoff = 1;
 
 
   static bool parseConfig(const char *spec) {
@@ -1643,12 +1647,21 @@ namespace alaska::vm {
     }
     uint64_t start = now();
     trimCohortPages();
-    if (evictedSinceCompaction < config.budgetBytes * config.compactEveryPercent / 100) {
+    uint64_t interval = config.budgetBytes * config.compactEveryPercent / 100 * compactBackoff;
+    if (evictedSinceCompaction < interval) {
       stats.compactCycles += now() - start;
       return;
     }
     evictedSinceCompaction = 0;
+    uint64_t pages = alloc::pagesInUse();
+    uint64_t released = stats.pagesReleased;
     compact();
+    released = stats.pagesReleased - released;
+    if (released * 50 >= pages) {
+      compactBackoff = 1;
+    } else if (compactBackoff < 4) {
+      compactBackoff *= 2;
+    }
     stats.compactCycles += now() - start;
   }
 #else
@@ -1663,6 +1676,7 @@ namespace alaska::vm {
 
   bool configure(const char *spec) {
     config = Config{};
+    compactBackoff = 1;
     if (!parseConfig(spec)) {
       return false;
     }
