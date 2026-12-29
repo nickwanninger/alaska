@@ -124,6 +124,10 @@ namespace alaska::vm {
     // fault_delay: cycles that each major fault waits before its swap-in, as a model of a store
     // in far memory (the transfer time of a remote fetch). 0: the store is local.
     uint64_t faultDelay = 0;
+    // timers=on | off: count the cycles of each step (the *_CYCLES counters). A read of the cycle
+    // counter waits for an empty pipeline and store queue on BOOM, as a fence does, and a major
+    // fault with its swap-out reads it about 18 times. Off: the counters stay 0.
+    bool timers = false;
   };
 
   // Event counters. Only the thread that holds the lock writes them, except the counters of minor
@@ -153,7 +157,7 @@ namespace alaska::vm {
     uint64_t bytesMoved;
     uint64_t promotions;  // first uses that moved an object off a staging page
     uint64_t groups;      // groups that a pause or a full page started
-    // Cycles (rdcycle on RISC-V, the TSC on x86) in each part of the VM.
+    // Cycles (rdcycle on RISC-V, the TSC on x86) in each part of the VM. 0 with timers=off.
     uint64_t cleanOut;     // objects that left without a copy (clean=on)
     uint64_t writeFaults;  // first writes to clean objects (clean=on)
     uint64_t evictCycles;
@@ -189,6 +193,12 @@ namespace alaska::vm {
 
 
   static Config config;
+
+
+  // The cycle counter for the step counters: 0 with timers=off.
+  static inline uint64_t timer() { return config.timers ? now() : 0; }
+
+
   static Stats stats;
   static Stats marked;
 
@@ -320,6 +330,8 @@ namespace alaska::vm {
         config.faultDelay = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "clean") == 0) {
         config.clean = strcmp(value, "on") == 0;
+      } else if (strcmp(item, "timers") == 0) {
+        config.timers = strcmp(value, "on") == 0;
       } else {
         alaska::printf("VM: unknown key '%s'\n", item);
         return false;
@@ -626,10 +638,27 @@ namespace alaska::vm {
   }
 
 
-  // The cycles that the program ran: the clock without the work of the VM.
-  static uint64_t programClock() {
-    return now() - (stats.evictCycles + stats.swapInCycles + stats.compactCycles);
-  }
+  // The clock of the program: it stands still while the VM works. Only place=cohort needs it, to
+  // find pauses. The caller of each method holds the lock.
+  struct ProgramClock {
+    uint64_t entered = 0;  // the cycle counter when the VM started its work
+    uint64_t inVm = 0;     // the cycles of all work before that
+    uint64_t time = 0;     // the cycles that the program ran until `entered`
+
+    void stop() {
+      if (config.placeCohort) {
+        entered = now();
+        time = entered - inVm;
+      }
+    }
+
+    void start() {
+      if (config.placeCohort) {
+        inVm += now() - entered;
+      }
+    }
+  };
+  static ProgramClock programClock;
 
 
   // The program clock at the last placement on the Used page.
@@ -638,7 +667,7 @@ namespace alaska::vm {
 
   // Append an object that the program uses now. A pause since the last one starts a group.
   static void *appendUsed(uint64_t *hte, size_t cls) {
-    bool paused = programClock() - lastPlacement > config.pause;
+    bool paused = programClock.time - lastPlacement > config.pause;
     if (paused) {
       stats.groups++;
     }
@@ -1241,7 +1270,7 @@ namespace alaska::vm {
   // so an access during the swap-out faults and its CAS wins; that member then stays resident.
   static void swapOutCohort() {
     uint64_t *values = cohortValues;
-    uint64_t coldStart = now();
+    uint64_t coldStart = timer();
     uint32_t kept = 0;
     bool marked = false;
     for (uint32_t i = 0; i < cohort.count; i++) {
@@ -1280,10 +1309,10 @@ namespace alaska::vm {
       fence();
     }
 
-    uint64_t writeStart = now();
+    uint64_t writeStart = timer();
     stats.coldCycles += writeStart - coldStart;
     Record *record = writeRecord(cohort, values);
-    uint64_t outStart = now();
+    uint64_t outStart = timer();
     stats.writeCycles += outStart - writeStart;
     uint32_t id = newRecordId(record);
     uint64_t out = outValue(id);
@@ -1299,7 +1328,7 @@ namespace alaska::vm {
     }
     // No access may use an old translation once its slot is free.
     fence();
-    uint64_t freeStart = now();
+    uint64_t freeStart = timer();
     stats.outCycles += freeStart - outStart;
 
     for (uint32_t i = 0; i < cohort.count; i++) {
@@ -1320,7 +1349,7 @@ namespace alaska::vm {
       evictedSinceCompaction += size;
     }
 
-    stats.freeCycles += now() - freeStart;
+    stats.freeCycles += timer() - freeStart;
     stats.recordsOut++;
     stats.storedBytesOut += record->storedBytes;
     storeBytes += footprint(record->totalBytes());
@@ -1335,9 +1364,9 @@ namespace alaska::vm {
 
 
   static void gatherTimed(uint64_t *victim) {
-    uint64_t start = now();
+    uint64_t start = timer();
     gather(cohort, victim);
-    stats.gatherCycles += now() - start;
+    stats.gatherCycles += timer() - start;
   }
 
 
@@ -1433,13 +1462,13 @@ namespace alaska::vm {
 
   // Evict until `bytes` more fit under the low mark.
   static void makeSpace(int64_t bytes) {
-    uint64_t start = now();
+    uint64_t start = timer();
     while (residentBytes() + bytes > lowMark) {
       if (!evictOne()) {
         break;
       }
     }
-    stats.evictCycles += now() - start;
+    stats.evictCycles += timer() - start;
   }
 
 
@@ -1473,7 +1502,7 @@ namespace alaska::vm {
     fence();
     removeFromCohortPage(data);
     stats.promotions++;
-    lastPlacement = programClock();
+    lastPlacement = programClock.time;
   }
 
 
@@ -1481,11 +1510,11 @@ namespace alaska::vm {
   // are prefetches and become cold or hot (config.prefetchCold). With clean=on, the record
   // stays: its members become clean, and members that are resident already stay as they are.
   static void swapIn(uint64_t *faulting, uint32_t id) {
-    uint64_t start = now();
+    uint64_t start = timer();
     Record *record = recordTable[id];
-    uint64_t readStart = now();
+    uint64_t readStart = timer();
     const char *image = readRecord(record);
-    stats.readCycles += now() - readStart;
+    stats.readCycles += timer() - readStart;
 
     alaska::RuntimeCache::OwnerPolicy::attach(cache());
 
@@ -1542,8 +1571,8 @@ namespace alaska::vm {
     if (!config.clean) {
       freeRecord(id);
     }
-    stats.swapInCycles += now() - start;
-    lastPlacement = programClock();
+    stats.swapInCycles += timer() - start;
+    lastPlacement = programClock.time;
   }
 
 
@@ -1833,14 +1862,14 @@ namespace alaska::vm {
     if (!config.compact) {
       return;
     }
-    uint64_t start = now();
+    uint64_t start = timer();
     uint64_t objectsBefore = stats.objectsOut;
     trimCohortPages();
-    stats.trimCycles += now() - start;
+    stats.trimCycles += timer() - start;
     stats.trimObjectsOut += stats.objectsOut - objectsBefore;
     uint64_t interval = config.budgetBytes * config.compactEveryPercent / 100 * compactBackoff;
     if (evictedSinceCompaction < interval) {
-      stats.compactCycles += now() - start;
+      stats.compactCycles += timer() - start;
       return;
     }
     evictedSinceCompaction = 0;
@@ -1853,7 +1882,7 @@ namespace alaska::vm {
     } else if (compactBackoff < 4) {
       compactBackoff *= 2;
     }
-    stats.compactCycles += now() - start;
+    stats.compactCycles += timer() - start;
   }
 #else
   static void maybeCompact() {}
@@ -1923,8 +1952,10 @@ namespace alaska::vm {
 
     lock();
     // The new object is not live yet, so the eviction cannot choose it.
+    programClock.stop();
     makeSpace(0);
     maybeCompact();
+    programClock.start();
     unlock();
   }
 
@@ -2068,15 +2099,17 @@ namespace alaska::vm {
           return true;
 
         case State::Cold: {
-          uint64_t start = now();
+          uint64_t start = timer();
           if (onCohortPage(addressOf(value)) && CohortPage::of(addressOf(value))->staging) {
             lock();
             if (load(hte) != value) {
               unlock();
               continue;
             }
+            programClock.stop();
             promote(hte, value);
-            stats.promoteCycles += now() - start;
+            programClock.start();
+            stats.promoteCycles += timer() - start;
             unlock();
           } else {
             if (!swap(hte, value, value & ~(hteInvalid | htePrefetched))) {
@@ -2088,7 +2121,7 @@ namespace alaska::vm {
           if (value & htePrefetched) {
             count(stats.prefetchUsed, 1);
           }
-          count(stats.minorCycles, now() - start);
+          count(stats.minorCycles, timer() - start);
           return true;
         }
 
@@ -2098,6 +2131,7 @@ namespace alaska::vm {
           if (stateOf(value) == State::Out) {
             uint32_t id = recordIdOf(value);
             stats.majorFaults++;
+            programClock.stop();
             if (config.faultDelay) {
               uint64_t until = now() + config.faultDelay;
               while (now() < until) {
@@ -2106,6 +2140,7 @@ namespace alaska::vm {
             makeSpace(recordTable[id]->rawBytes());
             swapIn(hte, id);
             maybeCompact();
+            programClock.start();
           }
           unlock();
           return true;
@@ -2205,6 +2240,7 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
+    alaska::printf("%s_TIMERS=%s\n", prefix, config.timers ? "on" : "off");
     alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix, (long)residentBytes());
     alaska::printf("%s_STORE_BYTES=%lu\n", prefix, (unsigned long)storeBytes);
     alaska::printf("%s_STORE_MEMORY=%lu\n", prefix, (unsigned long)storeLog.memory());
