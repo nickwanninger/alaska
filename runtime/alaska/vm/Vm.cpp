@@ -900,41 +900,90 @@ namespace alaska::vm {
   // The store
   //=========================
 
-  // The bytes of one cohort. Redis objects average about 50 bytes, so the record is small: an
-  // 4-byte header, then the HID of each member (4 bytes, with goneBit set when the member is no
-  // longer in the record: freed while out, stale, or detached), then the size class of each member
-  // (1 byte), then the payload: the object bytes in member order, copied or packed. The word codec
-  // names members by their index, so a member that is gone keeps its HID.
-  static constexpr uint32_t goneBit = 1u << 31;
+  // The bytes of one cohort. Redis objects average about 50 bytes, so the record is small:
+  //
+  //   header      4 bytes
+  //   gone bits   1 bit for each member: set when the member is no longer in the record (freed
+  //               while out, stale, or detached)
+  //   classes     1 byte for each member: its size class
+  //   HIDs        1 to 5 bytes for each member (MemberIds)
+  //   payload     the object bytes in member order, copied or packed
+  //
+  // The word codec names members by their index, so a member that is gone keeps its HID.
 
   // Free marks a record that was freed, until the log drops its bytes.
   enum class Encoding { Copy, Lz4, Words, Free };
 
+  // The HIDs of the members, each as its difference from the one before (the first one from 0).
+  // Objects that leave together often have near HIDs, so most of them take one byte. The
+  // difference d is stored as 2d, or -2d - 1 if it is negative, in 7-bit groups, lowest first;
+  // bit 7 of a byte says that another one follows.
+  struct MemberIds {
+    static constexpr size_t maxBytes = 5;  // for each member
+
+    const uint8_t *in;
+    uint32_t hid = 0;
+
+
+    uint32_t next() {
+      uint32_t bits = 0;
+      for (uint32_t shift = 0;; shift += 7) {
+        uint8_t byte = *in++;
+        bits |= uint32_t(byte & 127) << shift;
+        if (byte < 128) {
+          break;
+        }
+      }
+      hid += (bits >> 1) ^ (0 - (bits & 1));
+      return hid;
+    }
+
+
+    // Write `hid` after `previous`. Returns the end of the output.
+    static uint8_t *put(uint8_t *out, uint32_t previous, uint32_t hid) {
+      int32_t difference = int32_t(hid - previous);
+      uint32_t bits = (uint32_t(difference) << 1) ^ uint32_t(difference >> 31);
+      while (bits >= 128) {
+        *out++ = uint8_t(bits | 128);
+        bits >>= 7;
+      }
+      *out++ = uint8_t(bits);
+      return out;
+    }
+  };
+
+
   struct Record {
     uint32_t count : 10;
     uint32_t encodingBits : 2;
-    uint32_t storedBytes : 20;
+    uint32_t bodyBytes : 20;  // the HIDs and the payload
 
     Encoding encoding() const { return Encoding(encodingBits); }
+
+    bool isGone(uint32_t member) { return goneBits()[member / 8] >> (member % 8) & 1; }
+    void setGone(uint32_t member) { goneBits()[member / 8] |= uint8_t(1 << (member % 8)); }
+    void clearGone(uint32_t member) { goneBits()[member / 8] &= uint8_t(~(1 << (member % 8))); }
 
     // True if every member is gone.
     bool isEmpty() {
       for (uint32_t i = 0; i < count; i++) {
-        if (!(hids()[i] & goneBit)) {
+        if (!isGone(i)) {
           return false;
         }
       }
       return true;
     }
 
-    uint32_t *hids() { return reinterpret_cast<uint32_t *>(this + 1); }
-    uint8_t *classes() { return reinterpret_cast<uint8_t *>(hids() + count); }
-    char *payload() { return reinterpret_cast<char *>(classes() + count); }
+    static size_t goneBytes(uint32_t count) { return (count + 7) / 8; }
+    uint8_t *goneBits() { return reinterpret_cast<uint8_t *>(this + 1); }
+    uint8_t *classes() { return goneBits() + goneBytes(count); }
+    uint8_t *body() { return classes() + count; }
+    MemberIds ids() { return MemberIds{body()}; }
 
-    static size_t bytesFor(uint32_t count, uint32_t stored) {
-      return sizeof(Record) + count * (sizeof(uint32_t) + sizeof(uint8_t)) + stored;
+    static size_t bytesFor(uint32_t count, uint32_t body) {
+      return sizeof(Record) + goneBytes(count) + count + body;
     }
-    size_t totalBytes() { return bytesFor(count, storedBytes); }
+    size_t totalBytes() { return bytesFor(count, bodyBytes); }
 
     // The bytes of the members, uncompressed.
     uint32_t rawBytes() {
@@ -947,7 +996,8 @@ namespace alaska::vm {
   };
 
   static_assert(sizeof(Record) == 4);
-  static_assert(maxMembers < 1 << 10 && maxCohortBytes < 1 << 20 && Objects::classes <= 256);
+  static_assert(maxMembers < 1 << 10 && Objects::classes <= 256);
+  static_assert(maxCohortBytes + maxMembers * MemberIds::maxBytes < 1 << 20);
 
 
   // Records have IDs. An out HTE holds guardBase + id * 16, so the fault handler finds the
@@ -991,9 +1041,10 @@ namespace alaska::vm {
 
   // The ID of a live record, from the HTE of a member that is not gone.
   static uint32_t idOfRecord(Record *record) {
+    MemberIds ids = record->ids();
     for (uint32_t i = 0; i < record->count; i++) {
-      uint32_t hid = record->hids()[i];
-      if (hid & goneBit) {
+      uint32_t hid = ids.next();
+      if (record->isGone(i)) {
         continue;
       }
       uint32_t id = config.clean ? recordOfHid[hid] : recordIdOf(load(hteOf(hid)));
@@ -1072,11 +1123,12 @@ namespace alaska::vm {
   }
 
 
-  // The index of an HTE's member in a record, or -1.
+  // The index of an HTE's member in a record, or -1 if there is none or it is gone.
   static int memberOf(Record *record, uint64_t *hte) {
     uint32_t hid = uint32_t(hidOf(hte));
+    MemberIds ids = record->ids();
     for (uint32_t i = 0; i < record->count; i++) {
-      if (record->hids()[i] == hid) {
+      if (ids.next() == hid && !record->isGone(i)) {
         return int(i);
       }
     }
@@ -1095,7 +1147,7 @@ namespace alaska::vm {
     Record *record = recordTable[id];
     int member = memberOf(record, hte);
     if (member >= 0) {
-      record->hids()[member] |= goneBit;
+      record->setGone(uint32_t(member));
       if (record->isEmpty()) {
         freeRecord(id);
       }
@@ -1108,6 +1160,9 @@ namespace alaska::vm {
   static char rawImage[maxCohortBytes];
   static char packedImage[LZ4_COMPRESSBOUND(maxCohortBytes)];
   static LZ4_stream_t lz4State;
+  // The HIDs of the record that writeRecord packs, and of the one that readRecord read.
+  static uint8_t packedIds[maxMembers * MemberIds::maxBytes];
+  static uint32_t readIds[maxMembers];
 
 
   // Records below this size use the word codec with store=mixed.
@@ -1185,20 +1240,31 @@ namespace alaska::vm {
       }
     }
 
-    auto *record = static_cast<Record *>(storeAllocate(Record::bytesFor(cohort.count, stored)));
+    uint8_t *idsEnd = packedIds;
+    uint32_t previous = 0;
+    for (uint32_t i = 0; i < cohort.count; i++) {
+      uint32_t hid = uint32_t(hidOf(cohort.members[i]));
+      idsEnd = MemberIds::put(idsEnd, previous, hid);
+      previous = hid;
+    }
+    uint32_t idBytes = uint32_t(idsEnd - packedIds);
+
+    uint32_t body = idBytes + stored;
+    auto *record = static_cast<Record *>(storeAllocate(Record::bytesFor(cohort.count, body)));
     if (record == nullptr) {
       fatal("the store is out of memory");
     }
     record->count = cohort.count;
-    record->storedBytes = stored;
+    record->bodyBytes = body;
     record->encodingBits = uint32_t(encoding);
-    memcpy(record->payload(), payload, stored);
+    memcpy(record->body(), packedIds, idBytes);
+    memcpy(record->body() + idBytes, payload, stored);
+    stats.storedBytesOut += stored;
 
     // The members start as not in the record; swapOut adds each one whose HTE it changes.
     for (uint32_t i = 0; i < cohort.count; i++) {
-      size_t cls = classAt(addressOf(values[i]));
-      record->hids()[i] = uint32_t(hidOf(cohort.members[i])) | goneBit;
-      record->classes()[i] = uint8_t(cls);
+      record->setGone(i);
+      record->classes()[i] = uint8_t(classAt(addressOf(values[i])));
     }
     return record;
   }
@@ -1206,15 +1272,22 @@ namespace alaska::vm {
 
   // The object bytes of a record, decompressed if needed.
   static const char *readRecord(Record *record) {
+    MemberIds ids = record->ids();
+    for (uint32_t i = 0; i < record->count; i++) {
+      readIds[i] = ids.next();
+    }
+    // The payload starts where the HIDs end.
+    auto *payload = reinterpret_cast<const char *>(ids.in);
+    uint32_t stored = record->bodyBytes - uint32_t(ids.in - record->body());
+
     switch (record->encoding()) {
       case Encoding::Copy:
-        return record->payload();
+        return payload;
       case Encoding::Words:
-        WordCodec::unpack(record->hids(), record->payload(), rawImage, record->rawBytes());
+        WordCodec::unpack(readIds, payload, rawImage, record->rawBytes());
         break;
       case Encoding::Lz4: {
-        int raw =
-            LZ4_decompress_safe(record->payload(), rawImage, record->storedBytes, sizeof(rawImage));
+        int raw = LZ4_decompress_safe(payload, rawImage, int(stored), sizeof(rawImage));
         if (raw != int(record->rawBytes())) {
           fatal("LZ4 decompression failed");
         }
@@ -1333,7 +1406,7 @@ namespace alaska::vm {
         continue;
       }
       invalidateLater(hte);
-      record->hids()[i] &= ~goneBit;
+      record->clearGone(i);
     }
     // No access may use an old translation once its slot is free.
     fence();
@@ -1341,7 +1414,7 @@ namespace alaska::vm {
     stats.outCycles += freeStart - outStart;
 
     for (uint32_t i = 0; i < cohort.count; i++) {
-      if (record->hids()[i] & goneBit) {
+      if (record->isGone(i)) {
         continue;
       }
       uint64_t *hte = cohort.members[i];
@@ -1360,7 +1433,6 @@ namespace alaska::vm {
 
     stats.freeCycles += timer() - freeStart;
     stats.recordsOut++;
-    stats.storedBytesOut += record->storedBytes;
     storeBytes += footprint(record->totalBytes());
     recordsLive++;
     if (storeBytes > storePeak) {
@@ -1530,15 +1602,14 @@ namespace alaska::vm {
     size_t offset = 0;
     bool firstPlaced = true;
     for (uint32_t i = 0; i < record->count; i++) {
-      uint32_t hid = record->hids()[i];
       uint8_t sizeClass = record->classes()[i];
       size_t size = Objects::classSize(sizeClass);
       const char *bytes = image + offset;
       offset += size;
-      if (hid & goneBit) {
+      if (record->isGone(i)) {
         continue;
       }
-      uint64_t *hte = hteOf(hid);
+      uint64_t *hte = hteOf(readIds[i]);
       if (config.clean && load(hte) != outValue(id)) {
         continue;
       }
@@ -2015,7 +2086,7 @@ namespace alaska::vm {
     if (member < 0) {
       fatal("an out handle is not in its record");
     }
-    record->hids()[member] |= goneBit;
+    record->setGone(uint32_t(member));
     if (record->isEmpty()) {
       freeRecord(id);
     }
