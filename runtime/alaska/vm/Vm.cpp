@@ -110,6 +110,11 @@ namespace alaska::vm {
     // interval doubles, up to four times this value, while a compaction releases less than 2 %
     // of the pages, and starts again at this value when one releases more.
     uint64_t compactEveryPercent = 12;
+    // compact_growth_pct: a compaction also runs, whatever the interval, when the pages grew by
+    // this percent of the budget since the last one. With place=cohort, the objects that come back
+    // leave holes in the size-class pages, and the pages can grow long before the interval ends.
+    // 0: only the interval counts.
+    uint64_t compactGrowthPercent = 5;
     // clean=on | off: keep the record after a swap-in and track writes with NO_WRITE (Vm.hpp).
     bool clean = false;
     // arena=on | off: records up to 4 KB go to a compacted log (StoreLog.hpp), or all records come
@@ -244,6 +249,8 @@ namespace alaska::vm {
   static uint64_t evictedSinceCompaction = 0;
   // The factor on compact_every_pct: 1, 2 or 4.
   static uint64_t compactBackoff = 1;
+  // The page bytes after the last compaction (see compact_growth_pct).
+  static uint64_t compactedBytes = 0;
 
 
   static bool parseConfig(const char *spec) {
@@ -314,6 +321,8 @@ namespace alaska::vm {
         config.cohortPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "compact_every_pct") == 0) {
         config.compactEveryPercent = strtoull(value, nullptr, 0);
+      } else if (strcmp(item, "compact_growth_pct") == 0) {
+        config.compactGrowthPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "slack_pct") == 0) {
         config.slackPercent = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "store_slack_pct") == 0) {
@@ -1868,7 +1877,9 @@ namespace alaska::vm {
     stats.trimCycles += timer() - start;
     stats.trimObjectsOut += stats.objectsOut - objectsBefore;
     uint64_t interval = config.budgetBytes * config.compactEveryPercent / 100 * compactBackoff;
-    if (evictedSinceCompaction < interval) {
+    uint64_t growth = config.budgetBytes * config.compactGrowthPercent / 100;
+    bool grew = growth != 0 && alloc::pagesInUse() * alloc::pageBytes > compactedBytes + growth;
+    if (evictedSinceCompaction < interval && !grew) {
       stats.compactCycles += timer() - start;
       return;
     }
@@ -1877,6 +1888,7 @@ namespace alaska::vm {
     uint64_t released = stats.pagesReleased;
     compact();
     released = stats.pagesReleased - released;
+    compactedBytes = alloc::pagesInUse() * alloc::pageBytes;
     if (released * 50 >= pages) {
       compactBackoff = 1;
     } else if (compactBackoff < 4) {
@@ -1897,6 +1909,7 @@ namespace alaska::vm {
   bool configure(const char *spec) {
     config = Config{};
     compactBackoff = 1;
+    compactedBytes = 0;
     if (!parseConfig(spec)) {
       return false;
     }
