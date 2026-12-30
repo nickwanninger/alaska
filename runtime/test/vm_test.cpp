@@ -350,7 +350,7 @@ INSTANTIATE_TEST_SUITE_P(
                       "cohort=reach:16,store=lz4,clean=on", "cohort=object,store=lz4",
                       "cohort=reach:16,store=lz4,arena=off", "cohort=near:16,store=lz4",
                       "cohort=near:16,store=lz4,place=cohort",
-                      "cohort=reach:16,store=lz4,place=cohort,pause=0",
+                      "cohort=reach:16,store=lz4,place=cohort,pause=20000",
                       "cohort=reach:64,store=copy,place=cohort,compact=off",
                       "cohort=object,store=lz4,place=cohort,compact_pct=90",
                       "cohort=near:16,store=lz4,place=cohort,prefetch=hot",
@@ -481,8 +481,8 @@ TEST(CohortPage, WalksLiveObjectsInOrder) {
 
 
 // The program uses objects in fixed sets of eight that have no relation to their allocation
-// order. With place=cohort, the VM learns the sets: after some passes, a fault on one object
-// brings the others of its set.
+// order. With place=cohort and a pause, faults in a row share a group, and the VM learns the sets:
+// after some passes, a fault on one object brings the others of its set.
 TEST(VmPlace, CohortsFollowTheUse) {
   constexpr int sets = 512;
   constexpr int members = 8;

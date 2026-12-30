@@ -83,8 +83,11 @@ namespace alaska::vm {
     // the faulting object, in the order of the record. With prefetch=hot, a swap-in then costs no
     // later faults, but members that the program does not use stay in the group.
     bool staging = true;
-    // pause: with place=cohort, this many program cycles without a placement end a group.
-    uint64_t pause = 20000;
+    // pause: with place=cohort, which faults share a group. 0: each major fault starts a group, so
+    // the objects that came back together leave together. N: a fault joins the group of the last
+    // one if the program ran at most N cycles in between. Then the VM can learn groups that the
+    // pointers do not show, but it reads the cycle counter twice in each major fault.
+    uint64_t pause = 0;
     // store=copy | lz4 | mixed. mixed: the word codec (WordCodec.hpp) for records below 256 bytes,
     // and LZ4 for the others. A record that a codec does not make smaller is stored as a copy.
     StoreKind store = StoreKind::Lz4;
@@ -161,7 +164,7 @@ namespace alaska::vm {
     uint64_t objectsMoved;
     uint64_t bytesMoved;
     uint64_t promotions;  // first uses that moved an object off a staging page
-    uint64_t groups;      // groups that a pause or a full page started
+    uint64_t groups;      // groups that a major fault or a pause started
     // Cycles (rdcycle on RISC-V, the TSC on x86) in each part of the VM. 0 with timers=off.
     uint64_t cleanOut;     // objects that left without a copy (clean=on)
     uint64_t writeFaults;  // first writes to clean objects (clean=on)
@@ -647,22 +650,22 @@ namespace alaska::vm {
   }
 
 
-  // The clock of the program: it stands still while the VM works. Only place=cohort needs it, to
-  // find pauses. The caller of each method holds the lock.
+  // The clock of the program: it stands still while the VM works. Only pause=N needs it. The caller
+  // of each method holds the lock.
   struct ProgramClock {
     uint64_t entered = 0;  // the cycle counter when the VM started its work
     uint64_t inVm = 0;     // the cycles of all work before that
     uint64_t time = 0;     // the cycles that the program ran until `entered`
 
     void stop() {
-      if (config.placeCohort) {
+      if (config.pause != 0) {
         entered = now();
         time = entered - inVm;
       }
     }
 
     void start() {
-      if (config.placeCohort) {
+      if (config.pause != 0) {
         inVm += now() - entered;
       }
     }
@@ -674,13 +677,17 @@ namespace alaska::vm {
   static uint64_t lastPlacement = 0;
 
 
-  // Append an object that the program uses now. A pause since the last one starts a group.
-  static void *appendUsed(uint64_t *hte, size_t cls) {
-    bool paused = programClock.time - lastPlacement > config.pause;
-    if (paused) {
+  // Append an object that the program uses now: the object of a major fault, or one that leaves a
+  // staging page.
+  static void *appendUsed(uint64_t *hte, size_t cls, bool majorFault) {
+    bool newGroup = majorFault;
+    if (config.pause != 0) {
+      newGroup = programClock.time - lastPlacement > config.pause;
+    }
+    if (newGroup) {
       stats.groups++;
     }
-    return appendTo(Used, hte, cls, paused);
+    return appendTo(Used, hte, cls, newGroup);
   }
 
 
@@ -1574,7 +1581,7 @@ namespace alaska::vm {
   static void promote(uint64_t *hte, uint64_t cold) {
     void *data = addressOf(cold);
     size_t cls = CohortPage::classOf(data);
-    void *target = appendUsed(hte, cls);
+    void *target = appendUsed(hte, cls, false);
     memcpy(target, data, Objects::classSize(cls));
 
     uint64_t hot = reinterpret_cast<uintptr_t>(target) | (cold & hteNoWrite);
@@ -1618,10 +1625,10 @@ namespace alaska::vm {
       if (!config.placeCohort) {
         data = allocateSized(hte, sizeClass);
       } else if (!config.staging) {
-        data = firstPlaced ? appendUsed(hte, sizeClass) : appendTo(Used, hte, sizeClass, false);
+        data = firstPlaced ? appendUsed(hte, sizeClass, true) : appendTo(Used, hte, sizeClass, false);
         firstPlaced = false;
       } else if (hte == faulting) {
-        data = appendUsed(hte, sizeClass);
+        data = appendUsed(hte, sizeClass, true);
       } else {
         data = appendTo(Staging, hte, sizeClass, firstPlaced);
         firstPlaced = false;
