@@ -22,6 +22,7 @@
 // its CAS fail and keeps the object resident.
 
 #include <alaska/vm/CohortPage.hpp>
+#include <alaska/vm/StoreDictionary.hpp>
 #include <alaska/vm/StoreLog.hpp>
 #include <alaska/vm/Vm.hpp>
 #include <alaska/vm/WordCodec.hpp>
@@ -58,7 +59,7 @@ namespace alaska::vm {
   //=========================
 
   enum class CohortKind { Object, Page, Reach, Near };
-  enum class StoreKind { Copy, Lz4, Mixed };
+  enum class StoreKind { Copy, Lz4, Mixed, Dict };
 
   static constexpr uint32_t maxDeferred = 4096;
 
@@ -88,9 +89,13 @@ namespace alaska::vm {
     // one if the program ran at most N cycles in between. Then the VM can learn groups that the
     // pointers do not show, but it reads the cycle counter twice in each major fault.
     uint64_t pause = 0;
-    // store=copy | lz4 | mixed. mixed: the word codec (WordCodec.hpp) for records below 256 bytes,
-    // and LZ4 for the others. A record that a codec does not make smaller is stored as a copy.
+    // store=copy | lz4 | mixed | dict. mixed: the word codec (WordCodec.hpp) for records below 256
+    // bytes, and LZ4 for the others. dict: LZ4 with a shared dictionary (StoreDictionary.hpp), and
+    // mixed until the dictionary is ready. A record that a codec does not make smaller is stored as a copy.
     StoreKind store = StoreKind::Lz4;
+    // dict_sample_kb: with store=dict, the bytes of records that the dictionary is chosen from. One
+    // of 16 records goes to the sample.
+    size_t dictSampleBytes = 256 * 1024;
     // prefetch=cold | hot: the state of the objects that a swap-in brings with the faulting
     // one. Cold costs a minor fault on first use and shows which prefetches the program uses.
     bool prefetchCold = true;
@@ -308,10 +313,14 @@ namespace alaska::vm {
           config.store = StoreKind::Lz4;
         } else if (strcmp(value, "mixed") == 0) {
           config.store = StoreKind::Mixed;
+        } else if (strcmp(value, "dict") == 0) {
+          config.store = StoreKind::Dict;
         } else {
           alaska::printf("VM: unknown store '%s'\n", value);
           return false;
         }
+      } else if (strcmp(item, "dict_sample_kb") == 0) {
+        config.dictSampleBytes = strtoull(value, nullptr, 0) * 1024;
       } else if (strcmp(item, "prefetch") == 0) {
         config.prefetchCold = strcmp(value, "cold") == 0;
       } else if (strcmp(item, "compact") == 0) {
@@ -919,7 +928,7 @@ namespace alaska::vm {
   // The word codec names members by their index, so a member that is gone keeps its HID.
 
   // Free marks a record that was freed, until the log drops its bytes.
-  enum class Encoding { Copy, Lz4, Words, Free };
+  enum class Encoding { Copy, Lz4, Words, Dictionary, Free };
 
   // The HIDs of the members, each as its difference from the one before (the first one from 0).
   // Objects that leave together often have near HIDs, so most of them take one byte. The
@@ -962,8 +971,8 @@ namespace alaska::vm {
 
   struct Record {
     uint32_t count : 10;
-    uint32_t encodingBits : 2;
-    uint32_t bodyBytes : 20;  // the HIDs and the payload
+    uint32_t encodingBits : 3;
+    uint32_t bodyBytes : 19;  // the HIDs and the payload
 
     Encoding encoding() const { return Encoding(encodingBits); }
 
@@ -1004,7 +1013,7 @@ namespace alaska::vm {
 
   static_assert(sizeof(Record) == 4);
   static_assert(maxMembers < 1 << 10 && Objects::classes <= 256);
-  static_assert(maxCohortBytes + maxMembers * MemberIds::maxBytes < 1 << 20);
+  static_assert(maxCohortBytes + maxMembers * MemberIds::maxBytes < 1 << 19);
 
 
   // Records have IDs. An out HTE holds guardBase + id * 16, so the fault handler finds the
@@ -1167,6 +1176,7 @@ namespace alaska::vm {
   static char rawImage[maxCohortBytes];
   static char packedImage[LZ4_COMPRESSBOUND(maxCohortBytes)];
   static LZ4_stream_t lz4State;
+  static StoreDictionary dictionary;
   // The HIDs of the record that writeRecord packs, and of the one that readRecord read.
   static uint8_t packedIds[maxMembers * MemberIds::maxBytes];
   static uint32_t readIds[maxMembers];
@@ -1237,13 +1247,26 @@ namespace alaska::vm {
     const char *payload = rawImage;
     uint32_t stored = raw;
     Encoding encoding = Encoding::Copy;
+    if (config.store == StoreKind::Dict) {
+      dictionary.collect(rawImage, raw);
+    }
     if (config.store != StoreKind::Copy) {
-      bool words = config.store == StoreKind::Mixed && raw < wordCodecLimit;
-      uint32_t packed = words ? packWords(cohort, raw) : packLz4(raw);
-      if (packed < raw) {
+      uint32_t packed;
+      Encoding packedAs;
+      if (dictionary.isReady()) {
+        packed = uint32_t(dictionary.pack(rawImage, raw, packedImage, sizeof(packedImage)));
+        packedAs = Encoding::Dictionary;
+      } else if (config.store != StoreKind::Lz4 && raw < wordCodecLimit) {
+        packed = packWords(cohort, raw);
+        packedAs = Encoding::Words;
+      } else {
+        packed = packLz4(raw);
+        packedAs = Encoding::Lz4;
+      }
+      if (packed != 0 && packed < raw) {
         payload = packedImage;
         stored = packed;
-        encoding = words ? Encoding::Words : Encoding::Lz4;
+        encoding = packedAs;
       }
     }
 
@@ -1300,6 +1323,12 @@ namespace alaska::vm {
         }
         break;
       }
+      case Encoding::Dictionary:
+        if (dictionary.unpack(payload, stored, rawImage, sizeof(rawImage)) !=
+            int(record->rawBytes())) {
+          fatal("LZ4 decompression with the dictionary failed");
+        }
+        break;
       case Encoding::Free:
         fatal("a swap-in reads a free record");
     }
@@ -1991,6 +2020,7 @@ namespace alaska::vm {
     if (!parseConfig(spec)) {
       return false;
     }
+    dictionary.reset(config.dictSampleBytes);
     if (config.budgetBytes == 0) {
       active = false;
       return true;
@@ -2317,7 +2347,7 @@ namespace alaska::vm {
     VM_PRINT("RECORDS_MOVED", recordsMoved);
 #undef VM_PRINT
 
-    static const char *const stores[] = {"copy", "lz4", "mixed"};
+    static const char *const stores[] = {"copy", "lz4", "mixed", "dict"};
     static const char *const cohorts[] = {"object", "page", "reach", "near"};
     alaska::printf("%s_BUDGET_KB=%lu\n", prefix, (unsigned long)(config.budgetBytes / 1024));
     alaska::printf("%s_COHORT=%s\n", prefix, cohorts[int(config.cohort)]);
@@ -2330,6 +2360,7 @@ namespace alaska::vm {
     alaska::printf("%s_PAUSE=%lu\n", prefix, (unsigned long)config.pause);
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
+    alaska::printf("%s_DICTIONARY=%d\n", prefix, int(dictionary.isReady()));
     alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
     alaska::printf("%s_TIMERS=%s\n", prefix, config.timers ? "on" : "off");
     alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix, (long)residentBytes());

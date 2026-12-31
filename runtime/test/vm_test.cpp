@@ -283,8 +283,12 @@ TEST_P(VmModel, RandomOperationsKeepEveryByte) {
     if (objects.empty() || op < 30) {
       size_t size = randomSize();
       Object object{VmAllocator::halloc(size), std::vector<uint8_t>(size)};
-      for (auto &byte : object.shadow) {
-        byte = uint8_t(next());
+      // Half of the objects are random bytes, which every codec stores as a copy. The others are
+      // parts of one text, so that the codecs pack them.
+      static const char text[] = "Records of a store resemble each other more than they repeat. ";
+      bool isText = next() % 2 == 0;
+      for (size_t i = 0; i < size; i++) {
+        object.shadow[i] = isText ? uint8_t(text[(step + i) % (sizeof(text) - 1)]) : uint8_t(next());
       }
       memcpy(access(object.handle), object.shadow.data(), size);
       objects.push_back(std::move(object));
@@ -357,6 +361,9 @@ INSTANTIATE_TEST_SUITE_P(
                       "cohort=reach:16,store=lz4,place=cohort,staging=off,prefetch=hot,defer=64",
                       "cohort=near:16,store=lz4,place=cohort,staging=off",
                       "cohort=reach:16,store=mixed",
+                      "cohort=reach:16,store=dict,dict_sample_kb=36",
+                      "cohort=reach:16,store=dict,dict_sample_kb=36,place=cohort,staging=off,"
+                      "prefetch=hot,defer=64",
                       "cohort=reach:16,store=mixed,place=cohort,defer=64",
                       "cohort=reach:16,store=mixed,place=cohort,clean=on",
                       "cohort=object,store=mixed", "cohort=near:16,store=lz4,place=cohort,clean=on",
@@ -615,6 +622,44 @@ TEST(VmDefer, LeavesLeaveWithTheirParent) {
   // How many leaves the hand reaches before their parent depends on the free handle IDs that the
   // earlier tests left, so the case without defer has no fixed value.
   EXPECT_GT(perRecord[1], perRecord[0]);
+}
+
+
+// Records that resemble each other but do not repeat inside: a shared dictionary packs them, and
+// LZ4 alone does not. Every object must come back with its bytes.
+TEST(VmStore, DictionaryPacksSimilarRecords) {
+  static const char text[] = "the same forty-seven letters are in every object";
+  constexpr int count = 40000;
+  uint64_t stored[2];
+
+  for (bool shared : {false, true}) {
+    std::string spec = "budget_kb=256,cohort=object,dict_sample_kb=36,store=";
+    ASSERT_TRUE(vm::configure((spec + (shared ? "dict" : "lz4")).c_str()));
+
+    std::vector<void *> objects;
+    for (int i = 0; i < count; i++) {
+      objects.push_back(VmAllocator::halloc(64));
+      auto *data = static_cast<char *>(access(objects[i]));
+      memcpy(data, text, 48);
+      uint64_t value = uint64_t(i) * 0x9e3779b97f4a7c15ull;
+      memcpy(data + 48, &value, 8);
+      memset(data + 56, 0, 8);
+    }
+    stored[shared] = vm::snapshot().storeBytes;
+
+    for (int i = 0; i < count; i++) {
+      auto *data = static_cast<char *>(access(objects[i]));
+      uint64_t value = uint64_t(i) * 0x9e3779b97f4a7c15ull;
+      ASSERT_EQ(memcmp(data, text, 48), 0) << "object " << i;
+      ASSERT_EQ(memcmp(data + 48, &value, 8), 0) << "object " << i;
+    }
+    for (void *handle : objects) {
+      VmAllocator::hfree(handle);
+    }
+    EXPECT_EQ(vm::snapshot().storeBytes, 0u);
+  }
+
+  EXPECT_LT(stored[1], stored[0] * 2 / 3) << "lz4 " << stored[0] << ", dict " << stored[1];
 }
 
 
