@@ -54,6 +54,10 @@ alaska_option(ALASKA_SIZE_BITS 32)
 # until ALASKA_VM or YUKON_VM in the environment sets a budget.
 alaska_option(ALASKA_VM 0)
 
+# The hash tables of LZ4 take 2^N bytes. The records of the VM store are a few hundred bytes, and
+# store=dict uses two tables, so the default of 16 KB each fills the L1 data cache of Yukon.
+alaska_option(LZ4_MEMORY_USAGE 14)
+
 # The page layout of the template allocator: sized (a header before each object) or packed
 # (one header array at the start of each page). See runtime/rt/Allocator.hpp.
 alaska_option_nodef(ALASKA_PAGE_LAYOUT sized)

@@ -2361,6 +2361,7 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_DICTIONARY=%d\n", prefix, int(dictionary.isReady()));
+    alaska::printf("%s_LZ4_TABLE_BYTES=%d\n", prefix, 1 << LZ4_MEMORY_USAGE);
     alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
     alaska::printf("%s_TIMERS=%s\n", prefix, config.timers ? "on" : "off");
     alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix, (long)residentBytes());
