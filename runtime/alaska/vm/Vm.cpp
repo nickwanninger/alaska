@@ -150,10 +150,6 @@ namespace alaska::vm {
     // counter waits for an empty pipeline and store queue on BOOM, as a fence does, and a major
     // fault with its swap-out reads it about 18 times. Off: the counters stay 0.
     bool timers = false;
-    // touch=on | off: load the first cache lines of everything that a swap-out or a swap-in reads
-    // before the work on it. Those lines are mostly not in the cache, and the loads can wait for
-    // memory at the same time, while the work itself goes from object to object.
-    bool touch = false;
     // fault_sites=on | off: count the major faults of each instruction and return address, and
     // print the most frequent ones (FAULT_SITE) with the counters.
     bool faultSites = false;
@@ -372,8 +368,6 @@ namespace alaska::vm {
         config.faultDelay = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "clean") == 0) {
         config.clean = strcmp(value, "on") == 0;
-      } else if (strcmp(item, "touch") == 0) {
-        config.touch = strcmp(value, "on") == 0;
       } else if (strcmp(item, "fault_sites") == 0) {
         config.faultSites = strcmp(value, "on") == 0;
       } else if (strcmp(item, "timers") == 0) {
@@ -1239,32 +1233,7 @@ namespace alaska::vm {
 
 
   // Write the cohort's bytes into a new record.
-  // Load the cache lines of `bytes` at `start`, at most `most` of them, and do not wait for them.
-  static void touchLines(const void *start, size_t bytes, size_t most) {
-    constexpr uintptr_t line = 64;
-    uintptr_t first = reinterpret_cast<uintptr_t>(start) & ~(line - 1);
-    uintptr_t end = reinterpret_cast<uintptr_t>(start) + bytes;
-    if (end > first + most * line) {
-      end = first + most * line;
-    }
-    for (uintptr_t at = first; at < end; at += line) {
-#if defined(__riscv)
-      asm volatile("ld zero, 0(%0)" : : "r"(at));
-#else
-      __builtin_prefetch(reinterpret_cast<const void *>(at));
-#endif
-    }
-  }
-
-
   static Record *writeRecord(Cohort &cohort, uint64_t *values) {
-    if (config.touch) {
-      // The size of an object is in its header, which is on the first line or the one before.
-      for (uint32_t i = 0; i < cohort.count; i++) {
-        touchLines(static_cast<char *>(addressOf(values[i])) - sizeof(alloc::Slot), 72, 2);
-      }
-    }
-
     uint32_t raw = 0;
     for (uint32_t i = 0; i < cohort.count; i++) {
       void *data = addressOf(values[i]);
@@ -1336,15 +1305,9 @@ namespace alaska::vm {
 
   // The object bytes of a record, decompressed if needed.
   static const char *readRecord(Record *record) {
-    if (config.touch) {
-      touchLines(record, record->totalBytes(), 4);
-    }
     MemberIds ids = record->ids();
     for (uint32_t i = 0; i < record->count; i++) {
       readIds[i] = ids.next();
-      if (config.touch) {
-        touchLines(hteOf(readIds[i]), sizeof(uint64_t), 1);
-      }
     }
     // The payload starts where the HIDs end.
     auto *payload = reinterpret_cast<const char *>(ids.in);
@@ -2476,7 +2439,6 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_EVICT=%s\n", prefix, config.cohortEvict ? "on" : "off");
     alaska::printf("%s_PAUSE=%lu\n", prefix, (unsigned long)config.pause);
     alaska::printf("%s_REJOIN=%s\n", prefix, config.rejoin ? "on" : "off");
-    alaska::printf("%s_TOUCH=%s\n", prefix, config.touch ? "on" : "off");
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_DICTIONARY=%d\n", prefix, int(dictionary.isReady()));
