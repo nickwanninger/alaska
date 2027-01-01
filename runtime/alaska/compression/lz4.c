@@ -373,7 +373,45 @@ static unsigned LZ4_isLittleEndian(void)
 #define LZ4_PACK( __Declaration__ ) __pragma( pack(push, 1) ) __Declaration__ __pragma( pack(pop))
 #endif
 
-#if defined(LZ4_FORCE_MEMORY_ACCESS) && (LZ4_FORCE_MEMORY_ACCESS==2)
+/* LZ4_ALIGNED_ACCESS (not part of upstream LZ4)
+ * For little-endian 64-bit CPUs that have no fast unaligned access, such as RISC-V cores without
+ * Zicclsm. There a compiler makes each unaligned access from single bytes. With this macro, a read
+ * takes the one or two aligned words that hold the bytes and shifts them together, and a wild copy
+ * writes aligned words. An aligned word that holds one valid byte is on the same page as that byte,
+ * so the reads cannot fault. The compressed format does not change. */
+#ifndef LZ4_ALIGNED_ACCESS
+#  if defined(__riscv) && (__riscv_xlen == 64) && !defined(__riscv_zicclsm)
+#    define LZ4_ALIGNED_ACCESS 1
+#  else
+#    define LZ4_ALIGNED_ACCESS 0
+#  endif
+#endif
+
+#if LZ4_ALIGNED_ACCESS
+typedef U64 __attribute__((__may_alias__)) LZ4_word;
+
+/* The `size` (1 to 8) bytes at ptr, in the low bytes of the result. The other bytes are not zero. */
+LZ4_FORCE_INLINE U64 LZ4_readWords(const void* ptr, size_t size)
+{
+    size_t const address = (size_t)ptr;
+    unsigned const shift = (unsigned)(address & 7) * 8;
+    U64 const low  = *(const LZ4_word*)(address & ~(size_t)7);
+    U64 const high = *(const LZ4_word*)((address + size - 1) & ~(size_t)7);
+    /* Two shifts, because a shift by 64 is not defined. */
+    return (low >> shift) | ((high << 1) << (63 - shift));
+}
+#endif
+
+#if LZ4_ALIGNED_ACCESS
+
+static U16 LZ4_read16(const void* ptr) { const BYTE* p = (const BYTE*)ptr; return (U16)(p[0] | (p[1] << 8)); }
+static U32 LZ4_read32(const void* ptr) { return (U32)LZ4_readWords(ptr, 4); }
+static reg_t LZ4_read_ARCH(const void* ptr) { return (reg_t)LZ4_readWords(ptr, 8); }
+
+static void LZ4_write16(void* memPtr, U16 value) { LZ4_memcpy(memPtr, &value, sizeof(value)); }
+static void LZ4_write32(void* memPtr, U32 value) { LZ4_memcpy(memPtr, &value, sizeof(value)); }
+
+#elif defined(LZ4_FORCE_MEMORY_ACCESS) && (LZ4_FORCE_MEMORY_ACCESS==2)
 /* lie to the compiler about data alignment; use with caution */
 
 static U16 LZ4_read16(const void* memPtr) { return *(const U16*) memPtr; }
@@ -469,7 +507,13 @@ void LZ4_wildCopy8(void* dstPtr, const void* srcPtr, void* dstEnd)
     const BYTE* s = (const BYTE*)srcPtr;
     BYTE* const e = (BYTE*)dstEnd;
 
+#if LZ4_ALIGNED_ACCESS
+    /* Callers that copy inside one buffer have s + 8 <= d, so each read sees finished bytes. */
+    while (d < e && ((size_t)d & 7) != 0) { *d++ = *s++; }
+    while (d < e) { *(LZ4_word*)d = LZ4_readWords(s, 8); d+=8; s+=8; }
+#else
     do { LZ4_memcpy(d,s,8); d+=8; s+=8; } while (d<e);
+#endif
 }
 
 static const unsigned inc32table[8] = {0, 1, 2,  1,  0,  4, 4, 4};
