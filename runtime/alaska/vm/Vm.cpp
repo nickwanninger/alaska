@@ -89,6 +89,11 @@ namespace alaska::vm {
     // one if the program ran at most N cycles in between. Then the VM can learn groups that the
     // pointers do not show, but it reads the cycle counter twice in each major fault.
     uint64_t pause = 0;
+    // rejoin=on | off: with place=cohort and cohort=reach:N, a group that leaves a cohort page with
+    // fewer than N members also takes the cold objects that a pointer walk from its members finds.
+    // Without it, groups can only get smaller: objects that came back in separate faults leave
+    // separately, and a structure falls apart after some evictions.
+    bool rejoin = false;
     // store=copy | lz4 | mixed | dict. mixed: the word codec (WordCodec.hpp) for records below 256
     // bytes, and LZ4 for the others. dict: LZ4 with a shared dictionary (StoreDictionary.hpp), and
     // mixed until the dictionary is ready. A record that a codec does not make smaller is stored as a copy.
@@ -307,6 +312,8 @@ namespace alaska::vm {
         config.placeCohort = strcmp(value, "cohort") == 0;
       } else if (strcmp(item, "staging") == 0) {
         config.staging = strcmp(value, "on") == 0;
+      } else if (strcmp(item, "rejoin") == 0) {
+        config.rejoin = strcmp(value, "on") == 0;
       } else if (strcmp(item, "pause") == 0) {
         config.pause = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "store") == 0) {
@@ -785,11 +792,11 @@ namespace alaska::vm {
   }
 
 
-  // cohort=reach:N: a breadth-first walk from the victim through the handles in object
-  // contents. Cold objects join, up to N members; the walk passes through hot objects to reach
-  // the cold objects behind them. Out objects have no bytes to walk. The walk visits at most
-  // 4N objects.
-  static void gatherReach(Cohort &cohort, uint64_t *victim) {
+  // cohort=reach:N: a breadth-first walk from the members of the cohort (at first only the victim)
+  // through the handles in object contents. Cold objects join, up to N members; the walk passes
+  // through hot objects to reach the cold objects behind them. Out objects have no bytes to walk.
+  // The walk visits at most 4N objects.
+  static void gatherReach(Cohort &cohort) {
     static uint64_t *visited[4 * maxMembers];
     uint32_t limit = 4 * config.cohortMax;
     if (limit > 4 * maxMembers) {
@@ -797,7 +804,10 @@ namespace alaska::vm {
     }
 
     uint32_t seen = 0;
-    visited[seen++] = victim;
+    while (seen < cohort.count) {
+      visited[seen] = cohort.members[seen];
+      seen++;
+    }
 
     for (uint32_t next = 0; next < seen; next++) {
       uint64_t value = load(visited[next]);
@@ -897,6 +907,9 @@ namespace alaska::vm {
 
     if (onCohortPage(addressOf(load(victim)))) {
       gatherGroup(cohort, victim);
+      if (config.rejoin && config.cohort == CohortKind::Reach) {
+        gatherReach(cohort);
+      }
       return;
     }
 
@@ -907,7 +920,7 @@ namespace alaska::vm {
         gatherPage(cohort, victim);
         break;
       case CohortKind::Reach:
-        gatherReach(cohort, victim);
+        gatherReach(cohort);
         break;
       case CohortKind::Near:
         gatherNear(cohort, victim);
@@ -2439,6 +2452,7 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_PCT=%lu\n", prefix, (unsigned long)config.cohortPercent);
     alaska::printf("%s_COHORT_EVICT=%s\n", prefix, config.cohortEvict ? "on" : "off");
     alaska::printf("%s_PAUSE=%lu\n", prefix, (unsigned long)config.pause);
+    alaska::printf("%s_REJOIN=%s\n", prefix, config.rejoin ? "on" : "off");
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_DICTIONARY=%d\n", prefix, int(dictionary.isReady()));
