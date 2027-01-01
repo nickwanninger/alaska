@@ -378,13 +378,11 @@ static unsigned LZ4_isLittleEndian(void)
  * Zicclsm. There a compiler makes each unaligned access from single bytes. With this macro, a read
  * takes the one or two aligned words that hold the bytes and shifts them together, and a wild copy
  * writes aligned words. An aligned word that holds one valid byte is on the same page as that byte,
- * so the reads cannot fault. The compressed format does not change. */
+ * so the reads cannot fault. The compressed format does not change.
+ * It is off by default: on BOOM, which runs several byte loads at a time, it packs records of a few
+ * hundred bytes faster with a dictionary and slower without one. */
 #ifndef LZ4_ALIGNED_ACCESS
-#  if defined(__riscv) && (__riscv_xlen == 64) && !defined(__riscv_zicclsm)
-#    define LZ4_ALIGNED_ACCESS 1
-#  else
-#    define LZ4_ALIGNED_ACCESS 0
-#  endif
+#  define LZ4_ALIGNED_ACCESS 0
 #endif
 
 #if LZ4_ALIGNED_ACCESS
