@@ -362,6 +362,8 @@ INSTANTIATE_TEST_SUITE_P(
                       "cohort=near:16,store=lz4,place=cohort,staging=off",
                       "cohort=reach:16,store=mixed",
                       "cohort=reach:16,store=mixed,place=cohort,rejoin=on",
+                      "cohort=reach:16,store=mixed,place=cohort,staging=off,prefetch=hot,adapt=on",
+                      "cohort=near:16,store=lz4,place=cohort,adapt=on",
                       "cohort=reach:16,store=lz4,place=cohort,rejoin=on,staging=off,prefetch=hot,"
                       "defer=64",
                       "cohort=reach:16,store=dict,dict_sample_kb=36,lz4_accel=4",
@@ -528,6 +530,45 @@ TEST(VmPlace, CohortsFollowTheUse) {
   }
 
   EXPECT_LT(majors[1], majors[0] / 4) << "sized " << majors[0] << ", cohort " << majors[1];
+}
+
+
+// With adapt=on, the group limit falls while the program uses one object of each group, and rises
+// again when it uses all of them.
+TEST(VmPlace, GroupLimitFollowsTheUsedShare) {
+  constexpr int members = 16;
+  constexpr int sets = 4096;
+  ASSERT_TRUE(vm::configure("budget_kb=256,cohort=near:16,store=lz4,place=cohort,staging=off,"
+                            "prefetch=hot,adapt=on"));
+  EXPECT_EQ(vm::snapshot().groupLimit, 16u);
+
+  std::vector<void *> objects;
+  for (int i = 0; i < sets * members; i++) {
+    objects.push_back(VmAllocator::halloc(64));
+    fill(objects[i], 64, i);
+  }
+
+  uint64_t state = 7;
+  auto visit = [&](int used, int visits) {
+    for (int i = 0; i < visits; i++) {
+      state = state * 6364136223846793005ull + 1442695040888963407ull;
+      int first = int((state >> 33) % sets) * members;
+      for (int m = 0; m < used; m++) {
+        ASSERT_TRUE(check(objects[first + m], 64, first + m)) << "object " << first + m;
+      }
+    }
+  };
+  visit(1, 100000);
+  EXPECT_EQ(vm::snapshot().groupLimit, 4u);
+  visit(members, 100000);
+  EXPECT_EQ(vm::snapshot().groupLimit, 16u);
+
+  // Newest first, so that the next allocations get their HIDs in the order of the first ones.
+  while (!objects.empty()) {
+    VmAllocator::hfree(objects.back());
+    objects.pop_back();
+  }
+  EXPECT_EQ(vm::snapshot().residentBytes, 0);
 }
 
 

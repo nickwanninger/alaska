@@ -94,6 +94,9 @@ namespace alaska::vm {
     // finds. Without it, groups can only get smaller: objects that came back in separate faults leave
     // separately, and a structure falls apart after some evictions.
     bool rejoin = false;
+    // adapt=on | off: with cohort=reach:N or near:N, choose the group limit between 4 and N from the
+    // share of the members that the program uses after a swap-in. See adaptGroupLimit().
+    bool adapt = false;
     // store=copy | lz4 | mixed | dict. mixed: the word codec (WordCodec.hpp) for records below 256
     // bytes, and LZ4 for the others. dict: LZ4 with a shared dictionary (StoreDictionary.hpp), and
     // mixed until the dictionary is ready. A record that a codec does not make smaller is stored as a copy.
@@ -160,6 +163,7 @@ namespace alaska::vm {
   struct Stats {
     uint64_t minorFaults;
     uint64_t prefetchUsed;  // minor faults on objects that a swap-in prefetched
+    uint64_t limitChanges;  // changes of the group limit (adapt=on)
     uint64_t majorFaults;
     uint64_t handSteps;
     uint64_t coldMarks;  // hot handles that the hand made cold
@@ -317,6 +321,8 @@ namespace alaska::vm {
         config.placeCohort = strcmp(value, "cohort") == 0;
       } else if (strcmp(item, "staging") == 0) {
         config.staging = strcmp(value, "on") == 0;
+      } else if (strcmp(item, "adapt") == 0) {
+        config.adapt = strcmp(value, "on") == 0;
       } else if (strcmp(item, "rejoin") == 0) {
         config.rejoin = strcmp(value, "on") == 0;
       } else if (strcmp(item, "pause") == 0) {
@@ -727,6 +733,48 @@ namespace alaska::vm {
   static constexpr uint32_t maxMembers = 512;
   static constexpr uint64_t maxCohortBytes = 256 * 1024;
 
+  // The group limit in use: config.cohortMax, or what adapt=on chose. configure() sets it.
+  static uint32_t groupLimit = 16;
+  // The members of sampled swap-ins that the program used, and those that it did not use before the
+  // hand or an eviction reached them, since the last decision.
+  static uint64_t sampleUsed = 0;
+  static uint64_t sampleUnused = 0;
+
+
+  // True if the members of this swap-in come back cold, so that their first use is visible. That
+  // use costs a minor fault, so only one swap-in of `samplePeriod` is a sample.
+  static bool isSample() {
+    constexpr uint64_t samplePeriod = 16;
+    return config.adapt && stats.majorFaults % samplePeriod == 0;
+  }
+
+
+  // An object that moves costs cycles in and out, and a missing object costs a fault. So a group is
+  // worth its members only if the program uses most of them. Decide after each `window` members.
+  // The gap between the two limits keeps the group limit stable: smaller groups have a larger
+  // used share. The caller holds the lock.
+  static void adaptGroupLimit() {
+    constexpr uint64_t window = 1024, lowPercent = 65, highPercent = 75;
+    constexpr uint32_t smallest = 4;
+    uint64_t used = __atomic_load_n(&sampleUsed, __ATOMIC_RELAXED);
+    uint64_t total = used + sampleUnused;
+    if (total < window) {
+      return;
+    }
+
+    uint32_t limit = groupLimit;
+    if (used * 100 < total * lowPercent && limit / 2 >= smallest) {
+      limit /= 2;
+    } else if (used * 100 > total * highPercent) {
+      limit = limit * 2 < config.cohortMax ? limit * 2 : config.cohortMax;
+    }
+    stats.limitChanges += limit != groupLimit;
+    groupLimit = limit;
+    __atomic_store_n(&sampleUsed, 0, __ATOMIC_RELAXED);
+    sampleUnused = 0;
+  }
+
+
   // The objects that leave together. The victim is always the first member.
   struct Cohort {
     uint32_t count;
@@ -818,7 +866,7 @@ namespace alaska::vm {
         if (stateOf(value) != State::Cold || cohort.contains(hte)) {
           continue;
         }
-        if (cohort.count >= config.cohortMax || !cohort.add(hte, value)) {
+        if (cohort.count >= groupLimit || !cohort.add(hte, value)) {
           return;
         }
       }
@@ -837,9 +885,9 @@ namespace alaska::vm {
 
     // Half of the members can come from before the victim, and the rest from after it.
     for (int step = -1; step <= 1; step += 2) {
-      uint32_t limit = step < 0 ? 1 + config.cohortMax / 2 : config.cohortMax;
+      uint32_t limit = step < 0 ? 1 + groupLimit / 2 : groupLimit;
       uint64_t *hte = victim;
-      for (uint32_t visited = 0; visited < 2 * config.cohortMax && cohort.count < limit;
+      for (uint32_t visited = 0; visited < 2 * groupLimit && cohort.count < limit;
            visited++) {
         hte += step;
         if (hte < first || hte >= end) {
@@ -864,9 +912,9 @@ namespace alaska::vm {
 
     for (int side = 0; side < 2; side++) {
       bool forward = side == 1;
-      uint32_t limit = forward ? config.cohortMax : 1 + config.cohortMax / 2;
+      uint32_t limit = forward ? groupLimit : 1 + groupLimit / 2;
       void *data = start;
-      for (uint32_t visited = 0; visited < 2 * config.cohortMax && cohort.count < limit;
+      for (uint32_t visited = 0; visited < 2 * groupLimit && cohort.count < limit;
            visited++) {
         data = forward ? page->after(data) : page->before(data);
         if (data == nullptr || CohortPage::groupOf(data) != group) {
@@ -890,7 +938,7 @@ namespace alaska::vm {
     if (onCohortPage(addressOf(load(victim)))) {
       gatherGroup(cohort, victim);
       if (config.rejoin && config.cohort == CohortKind::Reach &&
-          cohort.count < config.cohortMax / 2) {
+          cohort.count < groupLimit / 2) {
         gatherReach(cohort);
       }
       return;
@@ -1400,6 +1448,7 @@ namespace alaska::vm {
       if (!isLive(hte, value) || stateOf(value) == State::Out) {
         continue;
       }
+      sampleUnused += (value & htePrefetched) != 0;
       if (stateOf(value) == State::Hot) {
         uint64_t cold = value | hteInvalid;
         if (!swap(hte, value, cold)) {
@@ -1550,7 +1599,7 @@ namespace alaska::vm {
         case State::Cold:
           // A prefetched object gets one turn of the hand to show that the program uses it.
           if (value & htePrefetched) {
-            swap(hte, value, value & ~htePrefetched);
+            sampleUnused += swap(hte, value, value & ~htePrefetched);
             continue;
           }
           gatherTimed(hte);
@@ -1627,7 +1676,7 @@ namespace alaska::vm {
 
 
   // Bring the record of `faulting` back. The faulting object becomes hot; the other members
-  // are prefetches and become cold or hot (config.prefetchCold). With clean=on, the record
+  // are prefetches and become cold or hot (config.prefetchCold, isSample()). With clean=on, the record
   // stays: its members become clean, and members that are resident already stay as they are.
   static void swapIn(uint64_t *faulting, uint32_t id) {
     uint64_t start = timer();
@@ -1638,6 +1687,7 @@ namespace alaska::vm {
 
     alaska::RuntimeCache::OwnerPolicy::attach(cache());
 
+    bool prefetchCold = config.prefetchCold || isSample();
     size_t offset = 0;
     bool firstPlaced = true;
     for (uint32_t i = 0; i < record->count; i++) {
@@ -1673,7 +1723,7 @@ namespace alaska::vm {
       }
       if (hte != faulting) {
         stats.prefetched++;
-        if (config.prefetchCold) {
+        if (prefetchCold) {
           value |= hteInvalid | htePrefetched;
         }
       }
@@ -2100,6 +2150,9 @@ namespace alaska::vm {
     }
 
     lowMark = int64_t(config.budgetBytes * config.lowPercent / 100);
+    groupLimit = config.cohortMax;
+    sampleUsed = 0;
+    sampleUnused = 0;
 
     if (guardBase == 0) {
       void *guard = mmap(nullptr, maxRecords * 16, PROT_NONE,
@@ -2314,6 +2367,7 @@ namespace alaska::vm {
           count(stats.minorFaults, 1);
           if (value & htePrefetched) {
             count(stats.prefetchUsed, 1);
+            count(sampleUsed, 1);
           }
           count(stats.minorCycles, timer() - start);
           return true;
@@ -2336,6 +2390,9 @@ namespace alaska::vm {
             }
             makeSpace(recordTable[id]->rawBytes());
             swapIn(hte, id);
+            if (config.adapt) {
+              adaptGroupLimit();
+            }
             maybeCompact();
             programClock.start();
           }
@@ -2361,6 +2418,7 @@ namespace alaska::vm {
     Snapshot out{};
     out.minorFaults = stats.minorFaults;
     out.prefetchUsed = stats.prefetchUsed;
+    out.groupLimit = groupLimit;
     out.majorFaults = stats.majorFaults;
     out.objectsOut = stats.objectsOut;
     out.recordsOut = stats.recordsOut;
@@ -2385,6 +2443,7 @@ namespace alaska::vm {
   alaska::printf("%s_" name "=%lu\n", prefix, (unsigned long)(stats.field - base.field))
     VM_PRINT("MINOR_FAULTS", minorFaults);
     VM_PRINT("PREFETCH_USED", prefetchUsed);
+    VM_PRINT("LIMIT_CHANGES", limitChanges);
     VM_PRINT("MAJOR_FAULTS", majorFaults);
     VM_PRINT("HAND_STEPS", handSteps);
     VM_PRINT("COLD_MARKS", coldMarks);
@@ -2439,6 +2498,8 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_EVICT=%s\n", prefix, config.cohortEvict ? "on" : "off");
     alaska::printf("%s_PAUSE=%lu\n", prefix, (unsigned long)config.pause);
     alaska::printf("%s_REJOIN=%s\n", prefix, config.rejoin ? "on" : "off");
+    alaska::printf("%s_ADAPT=%s\n", prefix, config.adapt ? "on" : "off");
+    alaska::printf("%s_GROUP_LIMIT=%u\n", prefix, groupLimit);
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_DICTIONARY=%d\n", prefix, int(dictionary.isReady()));

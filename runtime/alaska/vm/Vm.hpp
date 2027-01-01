@@ -132,6 +132,7 @@ namespace alaska::vm {
   struct Snapshot {
     uint64_t minorFaults;
     uint64_t prefetchUsed;
+    uint32_t groupLimit;    // the most objects of a group; adapt=on changes it
     uint64_t majorFaults;
     uint64_t objectsOut;
     uint64_t recordsOut;
