@@ -111,6 +111,11 @@ namespace alaska::vm {
   // fault is not a VM fault.
   bool handleFault(uint64_t hid);
 
+  // True with fault_sites=on. Then the entry calls faultAt() before handleFault(), with the program
+  // counter of the access and the return address register at that point.
+  extern bool countsFaultSites;
+  void faultAt(uint64_t pc, uint64_t ra);
+
 
   //=========================
   // Counters

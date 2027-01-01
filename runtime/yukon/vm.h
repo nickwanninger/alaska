@@ -63,8 +63,15 @@ struct yukon_vm_kbe_delegate {
 static inline uint64_t yukon_vm_hid(uint64_t tval) { return (tval << 2) >> 34; }
 
 
-// Called by the trampoline with utval. Returns nonzero if the access can run again.
-extern "C" __attribute__((visibility("hidden"), used)) int yukon_vm_kbe_fault(uint64_t tval) {
+// Called by the trampoline with utval and its frame, whose first word is ra. Returns nonzero if the
+// access can run again.
+extern "C" __attribute__((visibility("hidden"), used)) int yukon_vm_kbe_fault(
+    uint64_t tval, const uint64_t *frame) {
+  if (alaska::vm::countsFaultSites) {
+    uint64_t pc;
+    asm volatile("csrr %0, 0x841" : "=r"(pc));  // uepc
+    alaska::vm::faultAt(pc, frame[0]);
+  }
   if (alaska::vm::handleFault(yukon_vm_hid(tval))) {
     return 1;
   }
@@ -123,6 +130,7 @@ asm(".option push\n"
     "  frcsr t0\n"
     "  sd t0, 288(sp)\n"
     "  csrr a0, 0x843\n"  // utval
+    "  mv a1, sp\n"
     "  call yukon_vm_kbe_fault\n"
     "  ld t0, 288(sp)\n"
     "  fscsr t0\n"

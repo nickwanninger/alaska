@@ -141,6 +141,9 @@ namespace alaska::vm {
     // counter waits for an empty pipeline and store queue on BOOM, as a fence does, and a major
     // fault with its swap-out reads it about 18 times. Off: the counters stay 0.
     bool timers = false;
+    // fault_sites=on | off: count the major faults of each instruction and return address, and
+    // print the most frequent ones (FAULT_SITE) with the counters.
+    bool faultSites = false;
   };
 
   // Event counters. Only the thread that holds the lock writes them, except the counters of minor
@@ -351,6 +354,8 @@ namespace alaska::vm {
         config.faultDelay = strtoull(value, nullptr, 0);
       } else if (strcmp(item, "clean") == 0) {
         config.clean = strcmp(value, "on") == 0;
+      } else if (strcmp(item, "fault_sites") == 0) {
+        config.faultSites = strcmp(value, "on") == 0;
       } else if (strcmp(item, "timers") == 0) {
         config.timers = strcmp(value, "on") == 0;
       } else {
@@ -2013,6 +2018,74 @@ namespace alaska::vm {
   // Entry points
   //=========================
 
+  // The places in the program that cause major faults (fault_sites=on). A full table counts the
+  // other places in `missed`. Faults of several threads at a time can mix up their places.
+  struct FaultSites {
+    struct Site {
+      uint64_t pc;
+      uint64_t ra;
+      uint64_t count;
+    };
+    static constexpr uint32_t size = 4096;
+
+    Site sites[size];
+    uint64_t missed;
+    uint64_t pc;  // the access that the handler works on
+    uint64_t ra;
+
+
+    void count() {
+      uint32_t start = uint32_t(((pc ^ (ra << 7)) * 0x9e3779b97f4a7c15ull) >> 52);
+      for (uint32_t i = 0; i < 64; i++) {
+        Site &site = sites[(start + i) % size];
+        if (site.count == 0) {
+          site = {pc, ra, 0};
+        }
+        if (site.pc == pc && site.ra == ra) {
+          site.count++;
+          return;
+        }
+      }
+      missed++;
+    }
+
+
+    // Print the `most` sites with the most faults, and forget all of them.
+    void print(const char *prefix, uint32_t most) {
+      for (uint32_t rank = 0; rank < most; rank++) {
+        Site *top = &sites[0];
+        for (Site &site : sites) {
+          if (site.count > top->count) {
+            top = &site;
+          }
+        }
+        if (top->count == 0) {
+          break;
+        }
+        alaska::printf("%s_FAULT_SITE=%p ra %p count %lu\n", prefix, (void *)top->pc,
+                       (void *)top->ra, (unsigned long)top->count);
+        top->count = 0;
+      }
+      alaska::printf("%s_FAULT_SITES_MISSED=%lu\n", prefix, (unsigned long)missed);
+      clear();
+    }
+
+
+    void clear() {
+      memset(sites, 0, sizeof(sites));
+      missed = 0;
+    }
+  };
+  static FaultSites faultSites;
+  bool countsFaultSites = false;
+
+
+  void faultAt(uint64_t pc, uint64_t ra) {
+    faultSites.pc = pc;
+    faultSites.ra = ra;
+  }
+
+
   bool configure(const char *spec) {
     config = Config{};
     compactBackoff = 1;
@@ -2021,6 +2094,8 @@ namespace alaska::vm {
       return false;
     }
     dictionary.reset(config.dictSampleBytes);
+    faultSites.clear();
+    countsFaultSites = config.faultSites;
     if (config.budgetBytes == 0) {
       active = false;
       return true;
@@ -2252,6 +2327,9 @@ namespace alaska::vm {
           if (stateOf(value) == State::Out) {
             uint32_t id = recordIdOf(value);
             stats.majorFaults++;
+            if (countsFaultSites) {
+              faultSites.count();
+            }
             programClock.stop();
             if (config.faultDelay) {
               uint64_t until = now() + config.faultDelay;
@@ -2275,7 +2353,10 @@ namespace alaska::vm {
   // Counters
   //=========================
 
-  void mark() { marked = stats; }
+  void mark() {
+    marked = stats;
+    faultSites.clear();
+  }
 
 
   Snapshot snapshot() {
@@ -2364,6 +2445,9 @@ namespace alaska::vm {
     alaska::printf("%s_LZ4_TABLE_BYTES=%d\n", prefix, 1 << LZ4_MEMORY_USAGE);
     alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
     alaska::printf("%s_TIMERS=%s\n", prefix, config.timers ? "on" : "off");
+    if (config.faultSites) {
+      faultSites.print(prefix, 40);
+    }
     alaska::printf("%s_RESIDENT_BYTES=%ld\n", prefix, (long)residentBytes());
     alaska::printf("%s_STORE_BYTES=%lu\n", prefix, (unsigned long)storeBytes);
     alaska::printf("%s_STORE_MEMORY=%lu\n", prefix, (unsigned long)storeLog.memory());
