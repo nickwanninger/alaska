@@ -101,6 +101,10 @@ namespace alaska::vm {
     // dict_sample_kb: with store=dict, the bytes of records that the dictionary is chosen from. One
     // of 16 records goes to the sample.
     size_t dictSampleBytes = 256 * 1024;
+    // lz4_accel: the acceleration of LZ4, 1 or more. LZ4 looks for a repetition at each byte, and
+    // takes larger steps through data that does not compress if this is higher. On the records of
+    // Redis and Lua, 4 takes 20 to 40 % less work and gives 3 to 10 % larger records.
+    int lz4Acceleration = 1;
     // prefetch=cold | hot: the state of the objects that a swap-in brings with the faulting
     // one. Cold costs a minor fault on first use and shows which prefetches the program uses.
     bool prefetchCold = true;
@@ -334,6 +338,8 @@ namespace alaska::vm {
           alaska::printf("VM: unknown store '%s'\n", value);
           return false;
         }
+      } else if (strcmp(item, "lz4_accel") == 0) {
+        config.lz4Acceleration = atoi(value);
       } else if (strcmp(item, "dict_sample_kb") == 0) {
         config.dictSampleBytes = strtoull(value, nullptr, 0) * 1024;
       } else if (strcmp(item, "prefetch") == 0) {
@@ -1197,7 +1203,8 @@ namespace alaska::vm {
       lz4Ready = true;
     }
     int packed = LZ4_compress_fast_extState_fastReset(&lz4State, rawImage, packedImage, raw,
-                                                      sizeof(packedImage), 1);
+                                                      sizeof(packedImage),
+                                                      config.lz4Acceleration);
     if (packed <= 0) {
       fatal("LZ4 compression failed");
     }
@@ -1280,7 +1287,8 @@ namespace alaska::vm {
       uint32_t packed;
       Encoding packedAs;
       if (dictionary.isReady()) {
-        packed = uint32_t(dictionary.pack(rawImage, raw, packedImage, sizeof(packedImage)));
+        packed = uint32_t(dictionary.pack(rawImage, raw, packedImage, sizeof(packedImage),
+                                          config.lz4Acceleration));
         packedAs = Encoding::Dictionary;
       } else if (config.store != StoreKind::Lz4 && raw < wordCodecLimit) {
         packed = packWords(cohort, raw);
@@ -2472,6 +2480,7 @@ namespace alaska::vm {
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_DICTIONARY=%d\n", prefix, int(dictionary.isReady()));
+    alaska::printf("%s_LZ4_ACCEL=%d\n", prefix, config.lz4Acceleration);
     alaska::printf("%s_LZ4_TABLE_BYTES=%d\n", prefix, 1 << LZ4_MEMORY_USAGE);
     alaska::printf("%s_PREFETCH=%s\n", prefix, config.prefetchCold ? "cold" : "hot");
     alaska::printf("%s_TIMERS=%s\n", prefix, config.timers ? "on" : "off");

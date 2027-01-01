@@ -76,11 +76,13 @@ namespace alaska::vm {
     }
 
 
-    // Pack `size` bytes of `raw` into `out`. Returns the packed size, or 0 if it does not fit.
-    size_t pack(const char *raw, size_t size, char *out, size_t capacity) {
+    // Pack `size` bytes of `raw` into `out`, with the acceleration of LZ4. Returns the packed size,
+    // or 0 if it does not fit.
+    size_t pack(const char *raw, size_t size, char *out, size_t capacity, int acceleration) {
       LZ4_resetStream_fast(&state);
       LZ4_attach_dictionary(&state, &prepared);
-      int packed = LZ4_compress_fast_continue(&state, raw, out, int(size), int(capacity), 1);
+      int packed = LZ4_compress_fast_continue(&state, raw, out, int(size), int(capacity),
+                                              acceleration);
       return packed > 0 ? size_t(packed) : 0;
     }
 
@@ -147,7 +149,8 @@ namespace alaska::vm {
         size_t packed = 0;
         for (uint32_t test = 0; test < tests; test++) {
           uint32_t record = uint32_t(uint64_t(test) * sampleCount / tests);
-          packed += pack(sample + ends[record], ends[record + 1] - ends[record], out, sizeof(out));
+          packed += pack(sample + ends[record], ends[record + 1] - ends[record], out,
+                         sizeof(out), 1);
         }
         if (packed < bestPacked) {
           bestPacked = packed;

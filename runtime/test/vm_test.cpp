@@ -364,7 +364,7 @@ INSTANTIATE_TEST_SUITE_P(
                       "cohort=reach:16,store=mixed,place=cohort,rejoin=on,touch=on",
                       "cohort=reach:16,store=lz4,place=cohort,rejoin=on,staging=off,prefetch=hot,"
                       "defer=64",
-                      "cohort=reach:16,store=dict,dict_sample_kb=36",
+                      "cohort=reach:16,store=dict,dict_sample_kb=36,lz4_accel=4",
                       "cohort=reach:16,store=dict,dict_sample_kb=36,place=cohort,staging=off,"
                       "prefetch=hot,defer=64",
                       "cohort=reach:16,store=mixed,place=cohort,defer=64",
