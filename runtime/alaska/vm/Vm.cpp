@@ -90,8 +90,8 @@ namespace alaska::vm {
     // pointers do not show, but it reads the cycle counter twice in each major fault.
     uint64_t pause = 0;
     // rejoin=on | off: with place=cohort and cohort=reach:N, a group that leaves a cohort page with
-    // fewer than N members also takes the cold objects that a pointer walk from its members finds.
-    // Without it, groups can only get smaller: objects that came back in separate faults leave
+    // fewer than N / 2 members also takes the cold objects that a pointer walk from its members
+    // finds. Without it, groups can only get smaller: objects that came back in separate faults leave
     // separately, and a structure falls apart after some evictions.
     bool rejoin = false;
     // store=copy | lz4 | mixed | dict. mixed: the word codec (WordCodec.hpp) for records below 256
@@ -161,6 +161,7 @@ namespace alaska::vm {
     uint64_t coldMarks;  // hot handles that the hand made cold
     uint64_t evictFailures;
     uint64_t deferred;     // victims without a cohort that had to wait (defer=N)
+    uint64_t objectsWalked;  // objects whose contents a pointer walk read (cohort=reach:N)
     uint64_t deferredOut;  // of those, the ones that left alone after the wait
     uint64_t recordsOut;
     uint64_t objectsOut;
@@ -793,51 +794,26 @@ namespace alaska::vm {
 
 
   // cohort=reach:N: a breadth-first walk from the members of the cohort (at first only the victim)
-  // through the handles in object contents. Cold objects join, up to N members; the walk passes
-  // through hot objects to reach the cold objects behind them. Out objects have no bytes to walk.
-  // The walk visits at most 4N objects.
+  // through the handles in object contents. Every cold object that it finds joins, up to N members,
+  // and the walk goes on from there. It does not pass through hot objects: each object that the
+  // walk reads is likely not in the cache, and the cold objects behind a hot one are seldom part of
+  // the same structure.
   static void gatherReach(Cohort &cohort) {
-    static uint64_t *visited[4 * maxMembers];
-    uint32_t limit = 4 * config.cohortMax;
-    if (limit > 4 * maxMembers) {
-      limit = 4 * maxMembers;
-    }
-
-    uint32_t seen = 0;
-    while (seen < cohort.count) {
-      visited[seen] = cohort.members[seen];
-      seen++;
-    }
-
-    for (uint32_t next = 0; next < seen; next++) {
-      uint64_t value = load(visited[next]);
-      if (!isLive(visited[next], value) || stateOf(value) == State::Out) {
-        continue;
-      }
-
-      auto *words = static_cast<uint64_t *>(addressOf(value));
+    for (uint32_t next = 0; next < cohort.count; next++) {
+      stats.objectsWalked++;
+      auto *words = static_cast<uint64_t *>(addressOf(load(cohort.members[next])));
       size_t count = sizeAt(words) / sizeof(uint64_t);
-      for (size_t i = 0; i < count && seen < limit; i++) {
+      for (size_t i = 0; i < count; i++) {
         uint64_t *hte = hteOfWord(words[i]);
         if (hte == nullptr) {
           continue;
         }
-
-        bool known = false;
-        for (uint32_t j = 0; j < seen; j++) {
-          if (visited[j] == hte) {
-            known = true;
-            break;
-          }
-        }
-        if (known) {
+        uint64_t value = load(hte);
+        if (stateOf(value) != State::Cold || cohort.contains(hte)) {
           continue;
         }
-        visited[seen++] = hte;
-
-        uint64_t found = load(hte);
-        if (stateOf(found) == State::Cold && cohort.count < config.cohortMax) {
-          cohort.add(hte, found);
+        if (cohort.count >= config.cohortMax || !cohort.add(hte, value)) {
+          return;
         }
       }
     }
@@ -907,7 +883,8 @@ namespace alaska::vm {
 
     if (onCohortPage(addressOf(load(victim)))) {
       gatherGroup(cohort, victim);
-      if (config.rejoin && config.cohort == CohortKind::Reach) {
+      if (config.rejoin && config.cohort == CohortKind::Reach &&
+          cohort.count < config.cohortMax / 2) {
         gatherReach(cohort);
       }
       return;
@@ -2406,6 +2383,7 @@ namespace alaska::vm {
     VM_PRINT("EVICT_FAILURES", evictFailures);
     VM_PRINT("DEFERRED", deferred);
     VM_PRINT("DEFERRED_OUT", deferredOut);
+    VM_PRINT("OBJECTS_WALKED", objectsWalked);
     VM_PRINT("RECORDS_OUT", recordsOut);
     VM_PRINT("OBJECTS_OUT", objectsOut);
     VM_PRINT("BYTES_OUT", bytesOut);
