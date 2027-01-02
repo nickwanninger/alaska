@@ -755,9 +755,10 @@ namespace alaska::vm {
   // An object that moves costs cycles in and out, and a missing object costs a fault. So a group is
   // worth its members only if the program uses most of them. Decide after each `window` members.
   // The gap between the two limits keeps the group limit stable: smaller groups have a larger
-  // used share. The caller holds the lock.
+  // used share. A long window keeps a phase that is not typical, such as the load of a database,
+  // from deciding alone. The caller holds the lock.
   static void adaptGroupLimit() {
-    constexpr uint64_t window = 1024, lowPercent = 65, highPercent = 75;
+    constexpr uint64_t window = 16384, lowPercent = 65, highPercent = 75;
     constexpr uint32_t smallest = 4;
     uint64_t used = __atomic_load_n(&sampleUsed, __ATOMIC_RELAXED);
     uint64_t total = used + sampleUnused;

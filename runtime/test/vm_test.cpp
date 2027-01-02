@@ -537,7 +537,8 @@ TEST(VmPlace, CohortsFollowTheUse) {
 // again when it uses all of them.
 TEST(VmPlace, GroupLimitFollowsTheUsedShare) {
   constexpr int members = 16;
-  constexpr int sets = 4096;
+  // Enough sets for two decisions before the groups are single objects, which give no samples.
+  constexpr int sets = 16384;
   ASSERT_TRUE(vm::configure("budget_kb=256,cohort=near:16,store=lz4,place=cohort,staging=off,"
                             "prefetch=hot,adapt=on"));
   EXPECT_EQ(vm::snapshot().groupLimit, 16u);
@@ -558,9 +559,9 @@ TEST(VmPlace, GroupLimitFollowsTheUsedShare) {
       }
     }
   };
-  visit(1, 100000);
+  visit(1, 400000);
   EXPECT_EQ(vm::snapshot().groupLimit, 4u);
-  visit(members, 100000);
+  visit(members, 200000);
   EXPECT_EQ(vm::snapshot().groupLimit, 16u);
 
   // Newest first, so that the next allocations get their HIDs in the order of the first ones.
