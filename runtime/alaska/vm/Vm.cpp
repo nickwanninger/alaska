@@ -141,7 +141,7 @@ namespace alaska::vm {
     // from glibc.
     bool arena = true;
     // store_slack_pct: the holes of the log can take this percent of its live bytes.
-    uint32_t storeSlackPercent = 10;
+    uint32_t storeSlackPercent = 5;
     // dump=PATH: append the uncompressed bytes of each record to a file, for offline studies of
     // the store. For each record: the number of members and the raw bytes (32 bits each), then the
     // HID (32 bits) and the size class (32 bits) of each member, then the object bytes.
