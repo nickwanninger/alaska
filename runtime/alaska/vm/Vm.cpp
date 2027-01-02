@@ -1908,7 +1908,9 @@ namespace alaska::vm {
 
 
   // Move every live object off `page`. The page is not in its owner list any more, so no
-  // allocation can choose it.
+  // allocation can choose it. With place=cohort, the objects go to a cohort page, which takes every
+  // size class. Each one is a group of its own: that they were neighbors on a size-class page says
+  // nothing about their use.
   static void evacuate(alloc::SizedPage *page) {
     uintptr_t stride = alloc::SizedPage::stride(page->sizeClass);
     for (uintptr_t slot = uintptr_t(page) + alloc::SizedPage::firstSlot; slot < page->cursor;
@@ -1917,7 +1919,8 @@ namespace alaska::vm {
         size_t cls = page->sizeClass;
         moveObject(hte, reinterpret_cast<void *>(slot + sizeof(alloc::Slot)),
                    [cls](uint64_t *entry) {
-                     return allocateSized(entry, cls);
+                     return config.placeCohort ? appendTo(PackedUsed, entry, cls, true)
+                                               : allocateSized(entry, cls);
                    });
       }
     }
@@ -1935,6 +1938,29 @@ namespace alaska::vm {
       }
     }
     return live;
+  }
+
+
+  // Print the memory of both kinds of object pages, and how much of it the slots of live objects
+  // take. The rest is free slots, holes, and the unused ends of pages.
+  static void printPages(const char *prefix) {
+    uint64_t sized = 0, sizedLive = 0, cohort = 0, cohortLive = 0, classes = 0;
+    for (uint32_t cls = 0; cls < Objects::classes; cls++) {
+      classes += cache().objects.owned[cls] != nullptr;
+      for (auto *page = cache().objects.owned[cls]; page; page = page->nextOwned) {
+        sized += alloc::pageBytes;
+        sizedLive += liveBytes(page);
+      }
+    }
+    for (CohortPage *page = cohortPages; page; page = page->next) {
+      cohort += alloc::pageBytes;
+      cohortLive += page->liveBytes;
+    }
+    alaska::printf("%s_SIZED_BYTES=%lu\n", prefix, (unsigned long)sized);
+    alaska::printf("%s_SIZED_LIVE=%lu\n", prefix, (unsigned long)sizedLive);
+    alaska::printf("%s_SIZED_CLASSES=%lu\n", prefix, (unsigned long)classes);
+    alaska::printf("%s_COHORT_BYTES=%lu\n", prefix, (unsigned long)cohort);
+    alaska::printf("%s_COHORT_LIVE=%lu\n", prefix, (unsigned long)cohortLive);
   }
 
 
@@ -1970,8 +1996,10 @@ namespace alaska::vm {
 
   // Release the sparsest pages of the calling thread's cache until the object pages fit the
   // budget plus the slack. A page is a candidate if its live bytes are below compact_pct
-  // percent of the page. The free slots of the pages that stay must hold the live objects of
-  // the released pages, per size class.
+  // percent of the page. Without cohort pages, the free slots of the pages that stay must hold the
+  // live objects of the released pages, per size class, and the active pages stay. With them, the
+  // active pages can go too: a program that is done with its load keeps one almost empty page in
+  // each of its classes.
   static void compact() {
     auto &objects = cache().objects;
     uint64_t target = pageTarget();
@@ -1990,7 +2018,7 @@ namespace alaska::vm {
         uintptr_t live = liveBytes(page);
         uintptr_t capacity = alloc::pageBytes - alloc::SizedPage::firstSlot;
         spare[cls] += capacity - live;
-        if (page != objects.active[cls] && count < maxCandidates &&
+        if ((config.placeCohort || page != objects.active[cls]) && count < maxCandidates &&
             live * 100 < alloc::pageBytes * config.compactPercent) {
           candidates[count++] = {page, uint32_t(live), cls};
         }
@@ -2008,16 +2036,21 @@ namespace alaska::vm {
       uintptr_t capacity = alloc::pageBytes - alloc::SizedPage::firstSlot;
       // Releasing the page removes its free slots, and its objects need free slots elsewhere.
       uint64_t needed = (capacity - victim.live) + victim.live;
-      if (spare[victim.sizeClass] < needed) {
-        continue;
+      if (!config.placeCohort) {
+        if (spare[victim.sizeClass] < needed) {
+          continue;
+        }
+        spare[victim.sizeClass] -= needed;
       }
-      spare[victim.sizeClass] -= needed;
       candidates[chosen++] = victim;
       remaining -= alloc::pageBytes;
     }
 
     for (uint32_t i = 0; i < chosen; i++) {
       unlinkPage(candidates[i].page, candidates[i].sizeClass);
+      if (objects.active[candidates[i].sizeClass] == candidates[i].page) {
+        objects.active[candidates[i].sizeClass] = nullptr;
+      }
     }
     for (uint32_t i = 0; i < chosen; i++) {
       Candidate &victim = candidates[i];
@@ -2525,6 +2558,9 @@ namespace alaska::vm {
     alaska::printf("%s_STORE_PEAK=%lu\n", prefix, (unsigned long)storePeak);
     alaska::printf("%s_PAGE_BYTES=%lu\n", prefix,
                    (unsigned long)(alloc::pagesInUse() * alloc::pageBytes));
+#if !defined(ALASKA_PAGE_LAYOUT_PACKED)
+    printPages(prefix);
+#endif
     alaska::printf("%s_COMPACT=%s\n", prefix, config.compact ? "on" : "off");
     alaska::printf("%s_CLEAN=%s\n", prefix, config.clean ? "on" : "off");
     alaska::printf("%s_FAULT_DELAY=%lu\n", prefix, (unsigned long)config.faultDelay);
