@@ -733,7 +733,10 @@ namespace alaska::vm {
   static constexpr uint32_t maxMembers = 512;
   static constexpr uint64_t maxCohortBytes = 256 * 1024;
 
-  // The group limit in use: config.cohortMax, or what adapt=on chose. configure() sets it.
+  // The most members of a group of objects that came back before: config.cohortMax, or what
+  // adapt=on chose. An object that leaves for the first time gives no evidence of its use, and most
+  // of these never come back, so their groups have up to config.cohortMax members and compress
+  // well. configure() sets it.
   static uint32_t groupLimit = 16;
   // The members of sampled swap-ins that the program used, and those that it did not use before the
   // hand or an eviction reached them, since the last decision.
@@ -866,7 +869,7 @@ namespace alaska::vm {
         if (stateOf(value) != State::Cold || cohort.contains(hte)) {
           continue;
         }
-        if (cohort.count >= groupLimit || !cohort.add(hte, value)) {
+        if (cohort.count >= config.cohortMax || !cohort.add(hte, value)) {
           return;
         }
       }
@@ -885,9 +888,9 @@ namespace alaska::vm {
 
     // Half of the members can come from before the victim, and the rest from after it.
     for (int step = -1; step <= 1; step += 2) {
-      uint32_t limit = step < 0 ? 1 + groupLimit / 2 : groupLimit;
+      uint32_t limit = step < 0 ? 1 + config.cohortMax / 2 : config.cohortMax;
       uint64_t *hte = victim;
-      for (uint32_t visited = 0; visited < 2 * groupLimit && cohort.count < limit;
+      for (uint32_t visited = 0; visited < 2 * config.cohortMax && cohort.count < limit;
            visited++) {
         hte += step;
         if (hte < first || hte >= end) {
@@ -938,7 +941,7 @@ namespace alaska::vm {
     if (onCohortPage(addressOf(load(victim)))) {
       gatherGroup(cohort, victim);
       if (config.rejoin && config.cohort == CohortKind::Reach &&
-          cohort.count < groupLimit / 2) {
+          cohort.count < config.cohortMax / 2) {
         gatherReach(cohort);
       }
       return;
@@ -2408,8 +2411,12 @@ namespace alaska::vm {
   // Counters
   //=========================
 
+  static uint32_t markedGroupLimit = 0;
+
+
   void mark() {
     marked = stats;
+    markedGroupLimit = groupLimit;
     faultSites.clear();
   }
 
@@ -2500,6 +2507,7 @@ namespace alaska::vm {
     alaska::printf("%s_REJOIN=%s\n", prefix, config.rejoin ? "on" : "off");
     alaska::printf("%s_ADAPT=%s\n", prefix, config.adapt ? "on" : "off");
     alaska::printf("%s_GROUP_LIMIT=%u\n", prefix, groupLimit);
+    alaska::printf("%s_GROUP_LIMIT_AT_MARK=%u\n", prefix, markedGroupLimit);
     alaska::printf("%s_COHORT_PAGES=%lu\n", prefix, (unsigned long)cohortPageCount);
     alaska::printf("%s_STORE=%s\n", prefix, stores[int(config.store)]);
     alaska::printf("%s_DICTIONARY=%d\n", prefix, int(dictionary.isReady()));
