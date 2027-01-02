@@ -24,6 +24,7 @@ namespace alaska::alloc {
   // page's remote list, which the owner drains when it refills from the page.
   //
   // `Page` sets the layout of slots and reverse mappings inside a page. It must provide:
+  //   headerBytes, the part of each slot that is not the object
   //   uint32_t sizeClass; Page *nextOwned; bool ownedBy(uint64_t token) const;
   //   static Page *of(const void *data); Slot *headerOf(void *data);
   //   void init(size_t cls, uint64_t owner);   (on a zeroed page)
@@ -35,17 +36,20 @@ namespace alaska::alloc {
   struct PageHeap {
     using PageType = Page;
 
+    // The slots of a class take (cls + 1) * 16 bytes, with the header of the layout. So each slot
+    // starts 16 bytes after the last multiple of 16, every object is 16-byte aligned, and no slot
+    // has padding.
     static constexpr uint32_t classes = 256;
 
     // Objects of `maxSize` bytes or more do not fit in a class.
-    static constexpr size_t maxSize = classes * 16;
+    static constexpr size_t maxSize = classes * 16 - Page::headerBytes;
 
     static bool fits(size_t size) { return size != 0 && size < maxSize; }
 
     // Call only with a size that fits.
-    static size_t sizeClass(size_t size) { return (size - 1) / 16; }
+    static size_t sizeClass(size_t size) { return (size + Page::headerBytes - 1) / 16; }
 
-    static size_t classSize(size_t cls) { return (cls + 1) * 16; }
+    static size_t classSize(size_t cls) { return (cls + 1) * 16 - Page::headerBytes; }
 
     // The usable size of the object at `data`.
     static size_t usableSize(const void *data) { return classSize(Page::of(data)->sizeClass); }

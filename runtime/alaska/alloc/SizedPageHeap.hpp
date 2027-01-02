@@ -19,6 +19,7 @@ namespace alaska::alloc {
   // header followed by the object. The free list links through the headers. The descriptor
   // occupies the first `firstSlot` bytes, and the stride keeps every object 16-byte aligned.
   struct SizedPage : FreeList<Slot> {
+    static constexpr size_t headerBytes = sizeof(Slot);
     static constexpr uintptr_t firstSlot = 56;
 
     SizedPage *nextOwned;
@@ -26,8 +27,8 @@ namespace alaska::alloc {
 
     static SizedPage *of(const void *data) { return regionOf<SizedPage, pageBytes>(data); }
 
-    // The slot stride: the class size, the header, and padding to keep 16-byte alignment.
-    static uintptr_t stride(size_t cls) { return (cls + 2) * 16; }
+    // The slot stride: the header and the object.
+    static uintptr_t stride(size_t cls) { return (cls + 1) * 16; }
 
     // The header of the object at `data`.
     static Slot *headerOf(void *data) { return static_cast<Slot *>(data) - 1; }

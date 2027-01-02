@@ -319,9 +319,9 @@ TEST(AllocatorTest, CallocZeroesAndChecksOverflow) {
 
 
 TEST(AllocatorTest, ReallocKeepsHandleInSameClass) {
-  void *handle = TestAllocator::halloc(20);
-  EXPECT_EQ(TestAllocator::hrealloc(handle, 32), handle);
-  EXPECT_EQ(TestAllocator::hrealloc(handle, 17), handle);
+  void *handle = TestAllocator::halloc(28);
+  ASSERT_EQ(TestAllocator::hrealloc(handle, 40), handle);
+  ASSERT_EQ(TestAllocator::hrealloc(handle, 25), handle);
   TestAllocator::hfree(handle);
 }
 
@@ -479,7 +479,7 @@ TEST(StubAllocatorTest, ObjectsKeepMappings) {
   ASSERT_NE(object, nullptr);
   EXPECT_FALSE(alaska::Mapping::is_handle_slow(object));
   EXPECT_TRUE(isPageAddress(uintptr_t(object)));
-  EXPECT_EQ(StubAllocator::usableSize(object), 48u);
+  EXPECT_EQ(StubAllocator::usableSize(object), 40u);
 
   // The object's mapping is live and points at it.
   MappingSlot *mapping = ThreadBoundCache::ObjectPolicy::mappingOf(object);

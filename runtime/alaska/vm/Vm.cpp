@@ -1259,7 +1259,7 @@ namespace alaska::vm {
 
 
   static uint32_t packWords(const Cohort &cohort, uint32_t raw) {
-    uint32_t hids[wordCodecLimit / 16];
+    uint32_t hids[wordCodecLimit / 8];
     for (uint32_t i = 0; i < cohort.count; i++) {
       hids[i] = uint32_t(hidOf(cohort.members[i]));
     }

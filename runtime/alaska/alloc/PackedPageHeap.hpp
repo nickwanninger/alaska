@@ -23,6 +23,8 @@ namespace alaska::alloc {
   // free touch the descriptor and the header array, not the object. Objects are packed at the
   // class size with no per-object padding, and every object is 16-byte aligned.
   struct PackedPage : FreeList<Slot> {
+    // The headers are in their own array.
+    static constexpr size_t headerBytes = 0;
     static constexpr uintptr_t firstHeader = 72;
 
     PackedPage *nextOwned;

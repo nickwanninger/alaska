@@ -113,7 +113,7 @@ TEST_P(VmTest, FreeOfOutObjectNeedsNoSwapIn) {
   }
   ASSERT_NE(out, nullptr);
 
-  EXPECT_EQ(VmAllocator::usableSize(out), 32u);
+  EXPECT_EQ(VmAllocator::usableSize(out), 40u);
   auto before = vm::snapshot();
   VmAllocator::hfree(out);
   live.erase(live.begin() + index);
@@ -456,8 +456,8 @@ TEST(CohortPage, WalksLiveObjectsInOrder) {
       break;
     }
     EXPECT_EQ(uintptr_t(data) % 16, 0u);
-    EXPECT_LE(uintptr_t(data) + (cls + 1) * 16, uintptr_t(memory) + sizeof(memory));
-    memset(data, 0xff, (cls + 1) * 16);
+    EXPECT_LE(uintptr_t(data) + (cls + 1) * 16 - 8, uintptr_t(memory) + sizeof(memory));
+    memset(data, 0xff, (cls + 1) * 16 - 8);
     objects.push_back(data);
   }
   ASSERT_GT(objects.size(), 400u);

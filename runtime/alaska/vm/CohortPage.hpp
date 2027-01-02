@@ -50,8 +50,8 @@ namespace alaska::vm {
       return alloc::regionOf<CohortPage, alloc::pageBytes>(data);
     }
 
-    // The bytes that an object of `cls` takes: the object, its header, and alignment padding.
-    static uint32_t strideOf(size_t cls) { return uint32_t(cls + 2) * 16; }
+    // The bytes that an object of `cls` takes: the object and its header, as on a SizedPage.
+    static uint32_t strideOf(size_t cls) { return uint32_t(cls + 1) * 16; }
 
 
     // Set up a zeroed page.
